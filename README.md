@@ -274,6 +274,45 @@ una página sencilla (una más para desplegar junto al frontend).
   por si en el futuro construyes otro cliente (por ejemplo, un plugin de
   terceros) que prefiera recibir la respuesta completa de una sola vez.
 
+## Novedades v6: imágenes, documentos y ejecución de código arreglados
+
+Qué fallaba y cómo quedó (no se quitó ninguna función):
+
+- **Ejecutar código.** La API pública de Piston (`emkc.org`) **dejó de ser gratuita el
+  15-feb-2026** (ahora exige autorización), por eso "▶ Ejecutar" daba error. Ahora:
+  1. **JavaScript** corre directo en el navegador (Web Worker aislado, sin red, con
+     límite de 8 s). Si el código usa `require`/`process` (Node), va al servidor.
+  2. **Los demás lenguajes** (y Python) se ejecutan en **Judge0 CE** (`ce.judge0.com`,
+     gratuito y de código abierto) desde el backend. Soporta datos de entrada (`stdin`).
+  3. **Si el servidor no responde**, JavaScript y **Python** se ejecutan igual en el
+     navegador (Python con Pyodide, ~10 MB la primera vez; luego queda en caché).
+  - Si un programa pide datos (`input()`, `Scanner`, `scanf`, `prompt`…), aparece una
+    cajita **"Entrada del programa"** bajo el código: una línea por cada dato.
+  - Debajo de cada resultado se indica dónde se ejecutó (navegador / servidor).
+  - Judge0 público es compartido y tiene límites; para algo más estable instala el tuyo
+    y pon su dirección en `JUDGE0_URL` (ver `.env.example`). Piston sigue disponible como
+    motor opcional si tienes `PISTON_API_KEY` o tu propio servidor (`PISTON_URL`).
+- **Analizar imágenes.** Gemini recibía la imagen como texto base64 dentro de un
+  diccionario (el SDK la volvía a codificar y llegaba dañada). Ahora se envía como bytes
+  con `types.Part.from_bytes` y con el MIME real. Además:
+  - Si Gemini falla, el respaldo **Groq ahora también ve imágenes**
+    (`GROQ_VISION_MODELS`; se prueban en orden porque Groq retira modelos seguido:
+    `llama-4-scout` se retiró en julio de 2026).
+  - El navegador reduce las fotos grandes (máx. 1800 px) antes de subirlas.
+  - Si nada puede ver la imagen, CodIA lo dice en vez de responder sin verla.
+- **Analizar documentos.**
+  - Gemini recibe el **PDF completo** (tablas, gráficos y hasta PDFs escaneados); el texto
+    extraído queda como respaldo para Groq.
+  - El texto de Word ahora incluye las **tablas**, en orden.
+  - El texto del documento **se guarda en la conversación**: las preguntas siguientes
+    también pueden usarlo (antes solo lo veía la IA en el mensaje en que se subió).
+  - Límite de lectura subido a 12 000 caracteres (`DOC_MAX_CHARS`; a Groq se le mandan 6 000).
+  - Los errores ya no se disfrazan de "documento no válido"; se avisa si pesa más de 12 MB.
+- **Base de datos:** al arrancar se agregan solas las columnas que falten en `mensajes`
+  (`imagen_url`, `documento_url`, `documento_nombre`, `contexto_documento`). Antes, una
+  base creada con una versión vieja daba error 500 al guardar mensajes con adjuntos.
+- Pruebas nuevas: `backend/tests/test_adjuntos_y_codigo.py`.
+
 ## Qué extendería primero
 
 1. **Confirmar los permisos nativos de micrófono** una vez compiles para
