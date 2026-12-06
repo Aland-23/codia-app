@@ -27,6 +27,8 @@ La base de datos se crea sola la primera vez, en backend/codia.db
 
 import os
 import io
+import re
+import time
 import uuid
 import base64
 from datetime import datetime
@@ -135,6 +137,10 @@ class Mensaje(Base):
     imagen_url = Column(String, nullable=True)
     documento_url = Column(String, nullable=True)
     documento_nombre = Column(String, nullable=True)
+    # Texto extraído del documento adjunto: así, las preguntas SIGUIENTES de la
+    # misma conversación también pueden usar el documento (antes solo lo veía
+    # la IA en el mensaje en que se subió).
+    contexto_documento = Column(Text, nullable=True)
     creado_en = Column(DateTime, default=datetime.utcnow)
     conversacion = relationship("Conversacion", back_populates="mensajes")
 
@@ -153,6 +159,33 @@ class Archivo(Base):
 Base.metadata.create_all(bind=engine)
 
 
+def _migrar_columnas() -> None:
+    """create_all() crea tablas nuevas pero NO agrega columnas a una tabla que
+    ya existe. Si tu base (Neon/Postgres) se creó antes de que existieran las
+    columnas de imágenes/documentos, guardar un mensaje con adjunto fallaba con
+    error 500. Aquí agregamos las que falten (es seguro repetirlo)."""
+    from sqlalchemy import inspect, text
+
+    try:
+        existentes = {c["name"] for c in inspect(engine).get_columns("mensajes")}
+        necesarias = {
+            "imagen_url": "VARCHAR",
+            "documento_url": "VARCHAR",
+            "documento_nombre": "VARCHAR",
+            "contexto_documento": "TEXT",
+        }
+        for nombre, tipo in necesarias.items():
+            if nombre not in existentes:
+                with engine.begin() as con:
+                    con.execute(text(f"ALTER TABLE mensajes ADD COLUMN {nombre} {tipo}"))
+                print(f"[CodIA] columna agregada a mensajes: {nombre}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[CodIA] no se pudo revisar/migrar las columnas: {e}", flush=True)
+
+
+_migrar_columnas()
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -165,6 +198,7 @@ MIME_POR_EXTENSION = {
     "png": "image/png",
     "jpg": "image/jpeg",
     "webp": "image/webp",
+    "gif": "image/gif",
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
@@ -179,7 +213,28 @@ def extension_de_imagen(datos: bytes) -> str:
         return "jpg"
     if datos[:4] == b"RIFF" and datos[8:12] == b"WEBP":
         return "webp"
+    if datos[:4] == b"GIF8":
+        return "gif"
     return "png"
+
+
+def mime_de_imagen(datos: bytes, declarado: Optional[str] = None) -> str:
+    """MIME real de una imagen subida. Se confía en los bytes, no en lo que
+    diga el navegador (a veces llega vacío o equivocado, y Gemini rechaza la
+    imagen si el tipo no coincide con el contenido)."""
+    firmas_conocidas = (
+        datos[:8] == b"\x89PNG\r\n\x1a\n"
+        or datos[:3] == b"\xff\xd8\xff"
+        or (datos[:4] == b"RIFF" and datos[8:12] == b"WEBP")
+        or datos[:4] == b"GIF8"
+    )
+    if firmas_conocidas:
+        return MIME_POR_EXTENSION[extension_de_imagen(datos)]
+    if datos[4:8] == b"ftyp" and datos[8:12] in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+        return "image/heic"
+    if declarado and declarado.startswith("image/"):
+        return declarado
+    return "image/jpeg"
 
 
 def guardar_archivo(nombre: str, datos: bytes) -> None:
@@ -324,31 +379,95 @@ if _claves_groq:
         GROQ_DISPONIBLE = False
 
 
-def extraer_texto_documento(datos_bytes: bytes, mime: str, nombre: str) -> str:
+# Cuánto texto de un documento se guarda y se le manda a Gemini. A Groq (su plan
+# gratis tiene un límite de tokens por minuto bastante bajo) se le manda menos.
+MAX_CARACTERES_DOCUMENTO = int(os.getenv("DOC_MAX_CHARS", "12000"))
+MAX_CARACTERES_DOCUMENTO_GROQ = int(os.getenv("DOC_MAX_CHARS_GROQ", "6000"))
+MAX_BYTES_ADJUNTO = 12 * 1024 * 1024  # Gemini acepta ~20 MB por petición (el base64 pesa +33%)
+
+
+def _texto_docx(datos_bytes: bytes) -> str:
+    """Texto de un Word en el ORDEN real del documento: párrafos y también
+    tablas (antes las tablas se ignoraban por completo, y en tareas escolares
+    muchas veces ahí está lo importante)."""
+    from docx import Document
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    documento = Document(io.BytesIO(datos_bytes))
+    bloques = []
+    for hijo in documento.element.body.iterchildren():
+        etiqueta = hijo.tag.rsplit("}", 1)[-1]
+        if etiqueta == "p":
+            texto = Paragraph(hijo, documento).text
+            if texto.strip():
+                bloques.append(texto)
+        elif etiqueta == "tbl":
+            for fila in Table(hijo, documento).rows:
+                celdas = []
+                for celda in fila.cells:
+                    t = celda.text.replace("\n", " ").strip()
+                    if not celdas or celdas[-1] != t:  # las celdas combinadas se repiten
+                        celdas.append(t)
+                if any(celdas):
+                    bloques.append(" | ".join(celdas))
+    return "\n".join(bloques)
+
+
+def _texto_pdf(datos_bytes: bytes) -> str:
+    from pypdf import PdfReader
+
+    lector = PdfReader(io.BytesIO(datos_bytes))
+    if lector.is_encrypted:
+        try:
+            lector.decrypt("")  # muchos PDFs "protegidos" solo tienen clave de edición, no de lectura
+        except Exception:  # noqa: BLE001
+            raise ValueError("el PDF está protegido con contraseña")
+    paginas = []
+    for numero, pagina in enumerate(lector.pages, start=1):
+        texto = (pagina.extract_text() or "").strip()
+        if texto:
+            paginas.append(f"--- Página {numero} ---\n{texto}")
+    return "\n\n".join(paginas)
+
+
+def extraer_texto_documento(
+    datos_bytes: bytes, mime: str, nombre: str, max_caracteres: Optional[int] = None
+) -> str:
     """Extrae texto de un PDF o un Word (.docx). Se trunca para no gastar
     de más en tokens de la IA con documentos larguísimos."""
-    MAX_CARACTERES = 6000
+    limite = max_caracteres or MAX_CARACTERES_DOCUMENTO
     texto = ""
     try:
         if "pdf" in (mime or "") or nombre.lower().endswith(".pdf"):
-            from pypdf import PdfReader
-
-            lector = PdfReader(io.BytesIO(datos_bytes))
-            texto = "\n".join((pagina.extract_text() or "") for pagina in lector.pages)
+            texto = _texto_pdf(datos_bytes)
         elif nombre.lower().endswith(".docx") or "wordprocessingml" in (mime or ""):
-            from docx import Document
-
-            documento = Document(io.BytesIO(datos_bytes))
-            texto = "\n".join(parrafo.text for parrafo in documento.paragraphs)
+            texto = _texto_docx(datos_bytes)
         else:
             return "[Formato de documento no soportado; solo se aceptan PDF y Word (.docx)]"
     except Exception as e:
         return f"[No se pudo leer el documento: {e}]"
 
     texto = texto.strip()
-    if len(texto) > MAX_CARACTERES:
-        texto = texto[:MAX_CARACTERES] + "\n[...documento truncado por longitud...]"
+    if len(texto) > limite:
+        texto = texto[:limite] + "\n[...documento truncado por longitud...]"
     return texto or "[El documento no tiene texto extraíble (¿es una imagen escaneada?)]"
+
+
+def _es_pdf(nombre: str, mime: str) -> bool:
+    return "pdf" in (mime or "").lower() or (nombre or "").lower().endswith(".pdf")
+
+
+def _texto_historial(m: "Mensaje", limite_documento: Optional[int] = None) -> str:
+    """Texto de un mensaje del historial tal como se lo ve la IA. Si el mensaje
+    traía un documento, se vuelve a incluir su texto para que el chat pueda
+    seguir preguntando sobre él en los turnos siguientes."""
+    texto = m.contenido or ""
+    contexto = getattr(m, "contexto_documento", None)
+    if m.rol == "user" and contexto:
+        contexto = contexto[: (limite_documento or MAX_CARACTERES_DOCUMENTO)]
+        texto += f"\n\n[Documento adjunto: {m.documento_nombre or 'documento'}]\n{contexto}"
+    return texto
 
 
 def traducir_error_ia(error: Exception) -> str:
@@ -366,6 +485,9 @@ def traducir_error_ia(error: Exception) -> str:
         return "La clave de API configurada no es válida. Revisa el archivo .env del backend."
     if "timeout" in texto_error.lower() or "timed out" in texto_error.lower():
         return "El servicio de IA tardó demasiado en responder. Intenta de nuevo."
+    bajo = texto_error.lower()
+    if "image" in bajo and ("unable to process" in bajo or "invalid" in bajo or "unsupported" in bajo):
+        return "No pude leer esa imagen. Prueba con otra en formato JPG o PNG."
     return "No se pudo obtener respuesta de la IA en este momento. Intenta de nuevo en un momento."
 
 
@@ -528,13 +650,152 @@ def generar_imagen_ia(prompt: str) -> bytes:
     )
 
 
+# ---------------------------------------------------------------------------
+# Visión en Groq (respaldo cuando Gemini no puede analizar la imagen).
+# Groq cambia sus modelos con visión cada pocos meses (llama-4-scout se retiró
+# en julio de 2026), así que NO se fija uno: se prueban en orden los de esta
+# lista y se usa el primero que responda. Si vuelve a cambiar, basta con
+# actualizar GROQ_VISION_MODELS en las variables de entorno de Render
+# (modelos vigentes con visión: https://console.groq.com/docs/vision).
+# ---------------------------------------------------------------------------
+GROQ_VISION_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GROQ_VISION_MODELS",
+        "qwen/qwen3.8-27b,qwen/qwen3.6-27b,meta-llama/llama-4-scout-17b-16e-instruct",
+    ).split(",")
+    if m.strip()
+]
+
+
+def _quitar_pensamiento(texto: str) -> str:
+    """Algunos modelos con razonamiento (Qwen) devuelven su 'pensamiento' entre
+    <think>…</think>; el usuario solo debe ver la respuesta final."""
+    texto = re.sub(r"<think>.*?</think>", "", texto or "", flags=re.DOTALL)
+    texto = re.sub(r"^.*?</think>", "", texto, flags=re.DOTALL)
+    return texto.strip()
+
+
+def _mensaje_con_documento(mensaje: str, nombre: Optional[str], texto: Optional[str], limite: int) -> str:
+    if not texto:
+        return mensaje
+    return f"{mensaje}\n\n[Documento adjunto: {nombre or 'documento'}]\n{texto[:limite]}"
+
+
+def _contenidos_gemini(
+    mensaje_usuario: str,
+    historial: List[Mensaje],
+    imagen_base64: Optional[str] = None,
+    imagen_mime: Optional[str] = None,
+    documento_texto: Optional[str] = None,
+    documento_nombre: Optional[str] = None,
+    documento_pdf: Optional[bytes] = None,
+):
+    """Arma el historial + el mensaje nuevo en el formato de Gemini. Compartido
+    por la versión normal y la de streaming (antes estaba duplicado).
+
+    IMPORTANTE: las imágenes y los PDF se mandan como BYTES con
+    types.Part.from_bytes (la forma oficial del SDK google-genai). Antes se
+    pasaba el base64 como TEXTO dentro de un diccionario, y el SDK lo volvía
+    a codificar: Gemini recibía basura en vez de la imagen."""
+    from google.genai import types
+
+    contenidos = []
+    for m in historial:
+        rol_gemini = "user" if m.rol == "user" else "model"
+        contenidos.append({"role": rol_gemini, "parts": [{"text": _texto_historial(m)}]})
+
+    if documento_pdf:
+        # PDF nativo: Gemini lo lee entero (tablas, gráficos y hasta PDFs escaneados).
+        texto = f"{mensaje_usuario}\n\n[Documento adjunto: {documento_nombre or 'documento.pdf'} (PDF, va adjunto)]".strip()
+    else:
+        texto = _mensaje_con_documento(
+            mensaje_usuario, documento_nombre, documento_texto, MAX_CARACTERES_DOCUMENTO
+        ).strip() or "Analiza esta imagen."
+
+    if not (imagen_base64 or documento_pdf):
+        contenidos.append({"role": "user", "parts": [{"text": texto}]})
+        return contenidos
+
+    partes = [types.Part.from_text(text=texto or "Analiza esta imagen.")]
+    if imagen_base64:
+        datos = base64.b64decode(imagen_base64)
+        partes.append(types.Part.from_bytes(data=datos, mime_type=mime_de_imagen(datos, imagen_mime)))
+    if documento_pdf:
+        partes.append(types.Part.from_bytes(data=documento_pdf, mime_type="application/pdf"))
+    contenidos.append(types.Content(role="user", parts=partes))
+    return contenidos
+
+
+def _mensajes_groq(historial: List[Mensaje], texto_usuario: str) -> list:
+    mensajes = [{"role": "system", "content": INSTRUCCION_SISTEMA}]
+    for m in historial:
+        rol_groq = "user" if m.rol == "user" else "assistant"
+        mensajes.append({"role": rol_groq, "content": _texto_historial(m, MAX_CARACTERES_DOCUMENTO_GROQ)})
+    mensajes.append({"role": "user", "content": texto_usuario})
+    return mensajes
+
+
+def _groq_vision(
+    texto_usuario: str,
+    historial: List[Mensaje],
+    imagen_base64: str,
+    imagen_mime: Optional[str],
+) -> str:
+    """Analiza la imagen con un modelo de visión de Groq. Prueba cada modelo de
+    GROQ_VISION_MODELS hasta que uno responda; si ninguno sirve, lanza el
+    último error."""
+    datos = base64.b64decode(imagen_base64)
+    url_imagen = f"data:{mime_de_imagen(datos, imagen_mime)};base64,{imagen_base64}"
+    mensajes = _mensajes_groq(historial, "")[:-1]
+    mensajes.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": texto_usuario or "Analiza esta imagen."},
+                {"type": "image_url", "image_url": {"url": url_imagen}},
+            ],
+        }
+    )
+    ultimo_error: Optional[Exception] = None
+    for modelo in GROQ_VISION_MODELS:
+        try:
+            respuesta = POOL_GROQ.ejecutar(
+                lambda cliente, modelo=modelo: cliente.chat.completions.create(
+                    model=modelo, messages=mensajes, temperature=0.5
+                )
+            )
+            texto = _quitar_pensamiento(respuesta.choices[0].message.content or "")
+            if texto:
+                return texto
+            ultimo_error = RuntimeError(f"{modelo} no devolvió texto")
+        except Exception as e:  # noqa: BLE001
+            ultimo_error = e
+            print(f"[CodIA] visión Groq: {modelo} falló -> {str(e)[:200]}", flush=True)
+    raise ultimo_error or RuntimeError("No hay modelos de visión configurados en Groq")
+
+
+def _nota_sin_vision(texto_usuario: str) -> str:
+    return (
+        texto_usuario
+        + "\n\n[El usuario adjuntó una imagen, pero ningún sistema de visión respondió en este "
+        "momento. Avísale amablemente que no pudiste verla y que lo intente de nuevo en un minuto.]"
+    )
+
+
 def generar_respuesta_ia(
     mensaje_usuario: str,
     historial: List[Mensaje],
     imagen_base64: Optional[str] = None,
     imagen_mime: Optional[str] = None,
+    documento_texto: Optional[str] = None,
+    documento_nombre: Optional[str] = None,
+    documento_pdf: Optional[bytes] = None,
 ):
-    """Devuelve (texto_respuesta, proveedor_usado)."""
+    """Devuelve (texto_respuesta, proveedor_usado).
+
+    Orden: Gemini (ve imágenes y PDF) -> Groq con visión (si hay imagen) ->
+    Groq solo texto (con el texto extraído del documento)."""
 
     ultimo_error = None
 
@@ -542,18 +803,10 @@ def generar_respuesta_ia(
         try:
             from google.genai import types
 
-            contenidos = []
-            for m in historial:
-                rol_gemini = "user" if m.rol == "user" else "model"
-                contenidos.append({"role": rol_gemini, "parts": [{"text": m.contenido}]})
-
-            partes_usuario = [{"text": mensaje_usuario or "Analiza esta imagen."}]
-            if imagen_base64:
-                partes_usuario.append(
-                    {"inline_data": {"mime_type": imagen_mime or "image/png", "data": imagen_base64}}
-                )
-            contenidos.append({"role": "user", "parts": partes_usuario})
-
+            contenidos = _contenidos_gemini(
+                mensaje_usuario, historial, imagen_base64, imagen_mime,
+                documento_texto, documento_nombre, documento_pdf,
+            )
             respuesta = POOL_GEMINI.ejecutar(
                 lambda cliente: cliente.models.generate_content(
                     model="gemini-flash-latest",
@@ -561,25 +814,28 @@ def generar_respuesta_ia(
                     config=types.GenerateContentConfig(system_instruction=INSTRUCCION_SISTEMA),
                 )
             )
-            return respuesta.text, "gemini"
+            if respuesta.text:
+                return respuesta.text, "gemini"
+            raise ValueError("Gemini no devolvió texto (¿respuesta bloqueada?)")
         except Exception as error_gemini:
             print(f"[CodIA] Error de Gemini: {error_gemini}")
             ultimo_error = error_gemini  # seguimos al plan B
 
+    texto_para_groq = _mensaje_con_documento(
+        mensaje_usuario, documento_nombre, documento_texto, MAX_CARACTERES_DOCUMENTO_GROQ
+    )
+
+    if imagen_base64 and GROQ_DISPONIBLE:
+        try:
+            return _groq_vision(texto_para_groq, historial, imagen_base64, imagen_mime), "groq"
+        except Exception as error_vision:  # noqa: BLE001
+            print(f"[CodIA] Error de visión en Groq: {error_vision}")
+            ultimo_error = ultimo_error or error_vision
+
     if GROQ_DISPONIBLE:
         try:
-            mensajes_groq = [{"role": "system", "content": INSTRUCCION_SISTEMA}]
-            for m in historial:
-                rol_groq = "user" if m.rol == "user" else "assistant"
-                mensajes_groq.append({"role": rol_groq, "content": m.contenido})
-
-            texto_usuario = mensaje_usuario
-            if imagen_base64:
-                texto_usuario += (
-                    "\n\n[El usuario adjuntó una imagen, pero el sistema de respaldo actual "
-                    "no puede analizar imágenes; solo Gemini puede. Avísale de esto amablemente.]"
-                )
-            mensajes_groq.append({"role": "user", "content": texto_usuario})
+            texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
+            mensajes_groq = _mensajes_groq(historial, texto_usuario)
 
             respuesta_groq = POOL_GROQ.ejecutar(
                 lambda cliente: cliente.chat.completions.create(
@@ -588,7 +844,7 @@ def generar_respuesta_ia(
                     temperature=0.7,
                 )
             )
-            return respuesta_groq.choices[0].message.content, "groq"
+            return _quitar_pensamiento(respuesta_groq.choices[0].message.content or ""), "groq"
         except Exception as error_groq:
             print(f"[CodIA] Error de Groq: {error_groq}")
             raise HTTPException(status_code=502, detail=traducir_error_ia(error_groq))
@@ -602,11 +858,21 @@ def generar_respuesta_ia(
     )
 
 
+def _en_pedazos(texto: str, tamano: int = 40):
+    """Parte un texto ya completo en trocitos para que el chat lo muestre
+    escribiéndose, igual que una respuesta en streaming."""
+    for i in range(0, len(texto), tamano):
+        yield texto[i : i + tamano]
+
+
 def generar_respuesta_ia_stream(
     mensaje_usuario: str,
     historial: List[Mensaje],
     imagen_base64: Optional[str] = None,
     imagen_mime: Optional[str] = None,
+    documento_texto: Optional[str] = None,
+    documento_nombre: Optional[str] = None,
+    documento_pdf: Optional[bytes] = None,
 ):
     """Versión en streaming de generar_respuesta_ia: va produciendo (pedazo_de_texto,
     proveedor) a medida que la IA los genera, en vez de esperar la respuesta
@@ -623,17 +889,10 @@ def generar_respuesta_ia_stream(
         try:
             from google.genai import types
 
-            contenidos = []
-            for m in historial:
-                rol_gemini = "user" if m.rol == "user" else "model"
-                contenidos.append({"role": rol_gemini, "parts": [{"text": m.contenido}]})
-
-            partes_usuario = [{"text": mensaje_usuario or "Analiza esta imagen."}]
-            if imagen_base64:
-                partes_usuario.append(
-                    {"inline_data": {"mime_type": imagen_mime or "image/png", "data": imagen_base64}}
-                )
-            contenidos.append({"role": "user", "parts": partes_usuario})
+            contenidos = _contenidos_gemini(
+                mensaje_usuario, historial, imagen_base64, imagen_mime,
+                documento_texto, documento_nombre, documento_pdf,
+            )
 
             def _pedazos_gemini(cliente):
                 flujo = cliente.models.generate_content_stream(
@@ -659,20 +918,23 @@ def generar_respuesta_ia_stream(
                 return
             # todavía no se mandó nada al usuario: es seguro caer al plan B
 
+    texto_para_groq = _mensaje_con_documento(
+        mensaje_usuario, documento_nombre, documento_texto, MAX_CARACTERES_DOCUMENTO_GROQ
+    )
+
+    if imagen_base64 and GROQ_DISPONIBLE:
+        try:
+            texto_vision = _groq_vision(texto_para_groq, historial, imagen_base64, imagen_mime)
+            for trozo in _en_pedazos(texto_vision):
+                yield trozo, "groq"
+            return
+        except Exception as error_vision:  # noqa: BLE001
+            print(f"[CodIA] Error de visión en Groq (stream): {error_vision}")
+
     if GROQ_DISPONIBLE:
         try:
-            mensajes_groq = [{"role": "system", "content": INSTRUCCION_SISTEMA}]
-            for m in historial:
-                rol_groq = "user" if m.rol == "user" else "assistant"
-                mensajes_groq.append({"role": rol_groq, "content": m.contenido})
-
-            texto_usuario = mensaje_usuario
-            if imagen_base64:
-                texto_usuario += (
-                    "\n\n[El usuario adjuntó una imagen, pero el sistema de respaldo actual "
-                    "no puede analizar imágenes; solo Gemini puede. Avísale de esto amablemente.]"
-                )
-            mensajes_groq.append({"role": "user", "content": texto_usuario})
+            texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
+            mensajes_groq = _mensajes_groq(historial, texto_usuario)
 
             def _pedazos_groq(cliente):
                 flujo = cliente.chat.completions.create(
@@ -698,9 +960,34 @@ def generar_respuesta_ia_stream(
 
 
 # =========================================================
-# 3) EJECUCIÓN DE CÓDIGO (Piston - https://github.com/engineer-man/piston)
+# 3) EJECUCIÓN DE CÓDIGO
+#
+# Motores (se prueban en el orden de CODE_RUNNERS, por defecto "judge0,piston"):
+#   - judge0: Judge0 CE (https://ce.judge0.com), gratuito y de código abierto.
+#             Es el motor principal ahora.
+#   - piston: https://github.com/engineer-man/piston. La API pública de
+#             emkc.org DEJÓ de ser libre el 15-feb-2026 (exige autorización),
+#             por eso ya no es el motor por defecto: solo se usa si configuras
+#             PISTON_API_KEY, o tu propio servidor con PISTON_URL.
+# Además, el frontend ejecuta JavaScript y Python directamente en el navegador
+# (sin servidor) cuando este servicio no responde.
+#
+# Para algo más estable y sin límites compartidos, instala tu propio Judge0
+# y pon su dirección en JUDGE0_URL (y JUDGE0_AUTH_TOKEN si tiene clave).
 # =========================================================
-PISTON_URL = "https://emkc.org/api/v2/piston"
+def _limpiar_env(nombre: str, defecto: str = "") -> str:
+    return (os.getenv(nombre) or defecto).strip().strip("\"'")
+
+
+JUDGE0_URL = _limpiar_env("JUDGE0_URL", "https://ce.judge0.com").rstrip("/")
+JUDGE0_AUTH_TOKEN = _limpiar_env("JUDGE0_AUTH_TOKEN")
+JUDGE0_RAPIDAPI_KEY = _limpiar_env("JUDGE0_RAPIDAPI_KEY")  # si usas Judge0 vía RapidAPI
+JUDGE0_RAPIDAPI_HOST = _limpiar_env("JUDGE0_RAPIDAPI_HOST", "judge0-ce.p.rapidapi.com")
+PISTON_URL = _limpiar_env("PISTON_URL", "https://emkc.org/api/v2/piston").rstrip("/")
+PISTON_API_KEY = _limpiar_env("PISTON_API_KEY")
+CODE_RUNNERS = [r.strip().lower() for r in os.getenv("CODE_RUNNERS", "judge0,piston").split(",") if r.strip()]
+MAX_CARACTERES_CODIGO = 100_000
+MAX_CARACTERES_SALIDA = 20_000
 _runtimes_cache = None
 
 ALIAS_LENGUAJE = {
@@ -716,14 +1003,183 @@ ALIAS_LENGUAJE = {
     "go": "go", "golang": "go",
 }
 
+# --- Judge0: los ids de lenguaje cambian entre versiones, así que se buscan por
+# nombre en GET /languages (tomando la versión más nueva) y, si eso falla, se
+# usan estos ids de siempre (existen en todas las versiones 1.13.x).
+_JUDGE0_PATRONES = {
+    "python": r"^Python \(3", "javascript": r"^JavaScript \(Node", "typescript": r"^TypeScript \(",
+    "java": r"^Java \(", "c": r"^C \(GCC", "cpp": r"^C\+\+ \(GCC", "csharp": r"^C# \(",
+    "php": r"^PHP \(", "ruby": r"^Ruby \(", "go": r"^Go \(",
+}
+_JUDGE0_IDS_RESPALDO = {
+    "python": 71, "javascript": 63, "typescript": 74, "java": 62, "c": 50,
+    "cpp": 54, "csharp": 51, "php": 68, "ruby": 72, "go": 60,
+}
+_judge0_idiomas = {"datos": None, "hasta": 0.0}
+
+
+def _judge0_cabeceras() -> dict:
+    cab = {"Content-Type": "application/json", "Accept": "application/json"}
+    if JUDGE0_AUTH_TOKEN:
+        cab["X-Auth-Token"] = JUDGE0_AUTH_TOKEN
+    if JUDGE0_RAPIDAPI_KEY:
+        cab["X-RapidAPI-Key"] = JUDGE0_RAPIDAPI_KEY
+        cab["X-RapidAPI-Host"] = JUDGE0_RAPIDAPI_HOST
+    return cab
+
+
+def _judge0_id_y_nombre(lenguaje: str):
+    ahora = time.time()
+    if _judge0_idiomas["datos"] is None or ahora > _judge0_idiomas["hasta"]:
+        try:
+            r = requests.get(f"{JUDGE0_URL}/languages", headers=_judge0_cabeceras(), timeout=10)
+            r.raise_for_status()
+            _judge0_idiomas["datos"] = r.json()
+            _judge0_idiomas["hasta"] = ahora + 6 * 3600
+        except Exception as e:  # noqa: BLE001
+            _judge0_idiomas["hasta"] = ahora + 60  # no insistir cada petición
+            print(f"[CodIA] Judge0: no se pudo leer /languages ({str(e)[:120]}); uso ids de respaldo", flush=True)
+    candidatos = [
+        l for l in (_judge0_idiomas["datos"] or [])
+        if isinstance(l, dict) and re.search(_JUDGE0_PATRONES[lenguaje], str(l.get("name", "")))
+    ]
+    if candidatos:
+        elegido = max(candidatos, key=lambda l: l["id"])
+        return elegido["id"], str(elegido["name"])
+    return _JUDGE0_IDS_RESPALDO[lenguaje], lenguaje
+
+
+def _b64(texto: str) -> str:
+    return base64.b64encode((texto or "").encode("utf-8")).decode("ascii")
+
+
+def _de_b64(texto: Optional[str]) -> str:
+    if not texto:
+        return ""
+    try:
+        return base64.b64decode(texto).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _preparar_java(codigo: str) -> str:
+    """Judge0 guarda el archivo como Main.java y ejecuta `java Main`, así que la
+    clase que contiene main() tiene que llamarse Main. Si la IA la nombró
+    distinto (p. ej. Calculadora), se renombra."""
+    if re.search(r"\bclass\s+Main\b", codigo):
+        return codigo
+    pos_main = re.search(r"static\s+void\s+main\s*\(", codigo)
+    if not pos_main:
+        return codigo
+    publica = re.search(r"public\s+class\s+(\w+)", codigo)
+    if publica and publica.start() < pos_main.start():
+        nombre = publica.group(1)
+    else:
+        previas = list(re.finditer(r"\bclass\s+(\w+)", codigo[: pos_main.start()]))
+        if not previas:
+            return codigo
+        nombre = previas[-1].group(1)
+    return re.sub(rf"\b{re.escape(nombre)}\b", "Main", codigo)
+
+
+def _resultado_judge0(d: dict):
+    """Traduce la respuesta de Judge0 a (salida, error)."""
+    estado = d.get("status") or {}
+    sid = estado.get("id", 0)
+    stdout, stderr = _de_b64(d.get("stdout")), _de_b64(d.get("stderr"))
+    compilacion, mensaje = _de_b64(d.get("compile_output")), _de_b64(d.get("message"))
+    if sid == 3:  # terminó bien: lo que salga por stderr son avisos, no un fallo
+        extra = ("\n" if stdout and not stdout.endswith("\n") else "") + stderr if stderr else ""
+        return stdout + extra, ""
+    if sid == 6:  # error de compilación
+        return stdout, compilacion or mensaje or "Error de compilación"
+    if sid == 5:  # tiempo límite
+        return stdout, ((stderr + "\n") if stderr else "") + "⏱ Tiempo límite excedido: ¿hay un bucle infinito?"
+    if sid in (13, 14):  # fallo interno del motor: que lo intente otro
+        raise RuntimeError(f"Judge0: {estado.get('description', 'error interno')} {mensaje}".strip())
+    return stdout, stderr or mensaje or estado.get("description") or "Error de ejecución"
+
+
+def _ejecutar_judge0(lenguaje: str, codigo: str, stdin: str):
+    cab = _judge0_cabeceras()
+    lid, nombre = _judge0_id_y_nombre(lenguaje)
+    if lenguaje == "java":
+        codigo = _preparar_java(codigo)
+    cuerpo = {"language_id": lid, "source_code": _b64(codigo)}
+    if stdin:
+        cuerpo["stdin"] = _b64(stdin)
+    r = requests.post(
+        f"{JUDGE0_URL}/submissions",
+        params={"base64_encoded": "true", "wait": "false"},
+        json=cuerpo, headers=cab, timeout=15,
+    )
+    if r.status_code not in (200, 201):
+        raise RuntimeError(f"Judge0 respondió {r.status_code}: {r.text[:150]}")
+    token = (r.json() or {}).get("token")
+    if not token:
+        raise RuntimeError("Judge0 no devolvió un token de ejecución")
+
+    limite = time.time() + 25
+    espera = 0.6
+    while True:
+        time.sleep(espera)
+        espera = 1.0
+        g = requests.get(
+            f"{JUDGE0_URL}/submissions/{token}",
+            params={"base64_encoded": "true", "fields": "stdout,stderr,compile_output,message,status,time,memory"},
+            headers=cab, timeout=15,
+        )
+        if g.status_code != 200:
+            raise RuntimeError(f"Judge0 respondió {g.status_code} al consultar el resultado")
+        datos = g.json()
+        if (datos.get("status") or {}).get("id", 0) not in (1, 2):  # 1 = en cola, 2 = ejecutando
+            break
+        if time.time() > limite:
+            raise RuntimeError("Judge0 tardó demasiado (cola ocupada)")
+    return _resultado_judge0(datos), nombre
+
+
+def _piston_configurado() -> bool:
+    return bool(PISTON_API_KEY) or PISTON_URL != "https://emkc.org/api/v2/piston"
+
+
+def _cabeceras_piston() -> dict:
+    return {"Authorization": PISTON_API_KEY} if PISTON_API_KEY else {}
+
 
 def obtener_runtimes():
     global _runtimes_cache
     if _runtimes_cache is None:
-        respuesta = requests.get(f"{PISTON_URL}/runtimes", timeout=10)
+        respuesta = requests.get(f"{PISTON_URL}/runtimes", headers=_cabeceras_piston(), timeout=10)
         respuesta.raise_for_status()
         _runtimes_cache = respuesta.json()
     return _runtimes_cache
+
+
+def _ejecutar_piston(lenguaje: str, codigo: str, stdin: str):
+    coincidencia = next((r for r in obtener_runtimes() if r["language"] == lenguaje), None)
+    if coincidencia is None:
+        raise RuntimeError(f"Piston no tiene runtime para '{lenguaje}'.")
+    extensiones = {
+        "python": "py", "javascript": "js", "typescript": "ts", "java": "java",
+        "c": "c", "cpp": "cpp", "csharp": "cs", "php": "php", "ruby": "rb", "go": "go",
+    }
+    respuesta = requests.post(
+        f"{PISTON_URL}/execute",
+        json={
+            "language": lenguaje,
+            "version": coincidencia["version"],
+            "files": [{"name": f"main.{extensiones.get(lenguaje, 'txt')}", "content": codigo}],
+            "stdin": stdin or "",
+        },
+        headers=_cabeceras_piston(),
+        timeout=20,
+    )
+    respuesta.raise_for_status()
+    datos = respuesta.json()
+    run = datos.get("run", {})
+    error = run.get("stderr", "") or datos.get("compile", {}).get("stderr", "")
+    return (run.get("stdout", ""), error), coincidencia["version"]
 
 
 # =========================================================
@@ -775,6 +1231,7 @@ class RespuestaChat(BaseModel):
 class SolicitudEjecutar(BaseModel):
     lenguaje: str
     codigo: str
+    stdin: str = ""  # datos que el programa lee con input(), Scanner, scanf, etc.
 
 
 class RespuestaEjecutar(BaseModel):
@@ -782,6 +1239,7 @@ class RespuestaEjecutar(BaseModel):
     error: str
     lenguaje_usado: str
     version_usada: str
+    motor: str = ""
 
 
 class SolicitudGenerarImagen(BaseModel):
@@ -811,7 +1269,7 @@ app.add_middleware(
 # (rápido) y, si el disco se borró por un redeploy, desde la base de datos.
 import re as _re
 
-_NOMBRE_ARCHIVO_VALIDO = _re.compile(r"^[0-9a-f]{32}\.(png|jpg|webp|pdf|docx)$")
+_NOMBRE_ARCHIVO_VALIDO = _re.compile(r"^[0-9a-f]{32}\.(png|jpg|webp|gif|pdf|docx)$")
 
 
 @app.get("/api/imagenes/{nombre}")
@@ -855,8 +1313,10 @@ def estado():
     return {
         "gemini_disponible": GEMINI_DISPONIBLE,
         "groq_disponible": GROQ_DISPONIBLE,
-        "imagenes_disponible": GEMINI_DISPONIBLE,  # solo Gemini analiza imágenes
-        "ejecutar_codigo_disponible": True,
+        # Gemini analiza imágenes; Groq también si alguno de GROQ_VISION_MODELS sigue vigente
+        "imagenes_disponible": GEMINI_DISPONIBLE or GROQ_DISPONIBLE,
+        "ejecutar_codigo_disponible": True,  # además, JS y Python corren en el navegador si el servidor falla
+        "motores_codigo": [m for m in CODE_RUNNERS if m == "judge0" or (m == "piston" and _piston_configurado())],
         "generar_imagenes_disponible": GEMINI_DISPONIBLE,
         "documentos_disponible": GEMINI_DISPONIBLE or GROQ_DISPONIBLE,
         "voz_disponible": GROQ_DISPONIBLE,
@@ -907,40 +1367,66 @@ def borrar_conversacion(conversacion_id: int, db: Session = Depends(get_db)):
     return {"ok": True}
 
 
+def _decodificar_adjunto(contenido_b64: str, mensaje_error: str) -> bytes:
+    """Decodifica un adjunto en base64 (tolera el prefijo 'data:...;base64,') y
+    comprueba que no esté vacío ni sea demasiado pesado."""
+    if contenido_b64.startswith("data:") and "," in contenido_b64[:200]:
+        contenido_b64 = contenido_b64.split(",", 1)[1]
+    try:
+        datos = base64.b64decode(contenido_b64)
+    except Exception:
+        raise HTTPException(status_code=400, detail=mensaje_error)
+    if not datos:
+        raise HTTPException(status_code=400, detail=mensaje_error)
+    if len(datos) > MAX_BYTES_ADJUNTO:
+        raise HTTPException(
+            status_code=413,
+            detail=f"El archivo pesa demasiado (máximo {MAX_BYTES_ADJUNTO // (1024 * 1024)} MB).",
+        )
+    return datos
+
+
+_MARCADORES_SIN_TEXTO = ("[No se pudo leer", "[El documento no tiene texto", "[Formato de documento no soportado")
+
+
 def _preparar_mensaje_usuario(solicitud: "SolicitudChat", conversacion: Conversacion, db: Session):
     """Lógica compartida entre /api/chat y /api/chat/stream: guarda la
-    imagen/documento adjunto en disco, guarda el mensaje del usuario en la
-    base de datos, actualiza el título de la conversación si hace falta, y
-    devuelve (mensaje_para_ia, historial_previo) listos para pasarle a la IA."""
+    imagen/documento adjunto, guarda el mensaje del usuario en la base de
+    datos (con el texto del documento, para los turnos siguientes), actualiza
+    el título de la conversación si hace falta, y devuelve
+    (mensaje, historial_previo, adjuntos): `adjuntos` son los argumentos
+    extra que se le pasan tal cual a generar_respuesta_ia[_stream]."""
+    adjuntos: dict = {}
+
     imagen_url = None
     if solicitud.imagen_base64:
-        try:
-            extension = "png" if "png" in (solicitud.imagen_mime or "") else "jpg"
-            nombre_archivo = f"{uuid.uuid4().hex}.{extension}"
-            guardar_archivo(nombre_archivo, base64.b64decode(solicitud.imagen_base64))
-            imagen_url = f"/api/imagenes/{nombre_archivo}"
-        except Exception:
-            raise HTTPException(status_code=400, detail="La imagen enviada no es válida")
+        datos_imagen = _decodificar_adjunto(solicitud.imagen_base64, "La imagen enviada no es válida")
+        nombre_archivo = f"{uuid.uuid4().hex}.{extension_de_imagen(datos_imagen)}"
+        guardar_archivo(nombre_archivo, datos_imagen)
+        imagen_url = f"/api/imagenes/{nombre_archivo}"
+        # base64 limpio (sin prefijo data:) y MIME real según los bytes, no según el navegador
+        adjuntos["imagen_base64"] = base64.b64encode(datos_imagen).decode("ascii")
+        adjuntos["imagen_mime"] = mime_de_imagen(datos_imagen, solicitud.imagen_mime)
 
     documento_url = None
-    mensaje_para_ia = solicitud.mensaje
+    contexto_documento = None
     if solicitud.documento_base64:
-        try:
-            datos_documento = base64.b64decode(solicitud.documento_base64)
-            nombre_original = solicitud.documento_nombre or "documento"
-            extension = "pdf" if nombre_original.lower().endswith(".pdf") else "docx"
-            nombre_archivo = f"{uuid.uuid4().hex}.{extension}"
-            guardar_archivo(nombre_archivo, datos_documento)
-            documento_url = f"/api/imagenes/{nombre_archivo}"
+        datos_documento = _decodificar_adjunto(solicitud.documento_base64, "El documento enviado no es válido")
+        nombre_original = solicitud.documento_nombre or "documento"
+        es_pdf = _es_pdf(nombre_original, solicitud.documento_mime or "")
+        nombre_archivo = f"{uuid.uuid4().hex}.{'pdf' if es_pdf else 'docx'}"
+        guardar_archivo(nombre_archivo, datos_documento)
+        documento_url = f"/api/imagenes/{nombre_archivo}"
 
-            texto_extraido = extraer_texto_documento(
-                datos_documento, solicitud.documento_mime or "", nombre_original
-            )
-            mensaje_para_ia = (
-                f"{solicitud.mensaje}\n\n[Documento adjunto: {nombre_original}]\n{texto_extraido}"
-            )
-        except Exception:
-            raise HTTPException(status_code=400, detail="El documento enviado no es válido")
+        texto_extraido = extraer_texto_documento(datos_documento, solicitud.documento_mime or "", nombre_original)
+        adjuntos["documento_texto"] = texto_extraido
+        adjuntos["documento_nombre"] = nombre_original
+        if not texto_extraido.startswith(_MARCADORES_SIN_TEXTO):
+            contexto_documento = texto_extraido
+        # Gemini lee el PDF completo (tablas, gráficos, escaneados); el texto
+        # extraído queda para el respaldo de Groq y para los turnos siguientes.
+        if es_pdf and GEMINI_DISPONIBLE:
+            adjuntos["documento_pdf"] = datos_documento
 
     historial_previo = (
         db.query(Mensaje)
@@ -956,6 +1442,7 @@ def _preparar_mensaje_usuario(solicitud: "SolicitudChat", conversacion: Conversa
         imagen_url=imagen_url,
         documento_url=documento_url,
         documento_nombre=solicitud.documento_nombre if documento_url else None,
+        contexto_documento=contexto_documento,
     )
     db.add(mensaje_usuario)
 
@@ -964,7 +1451,7 @@ def _preparar_mensaje_usuario(solicitud: "SolicitudChat", conversacion: Conversa
         conversacion.titulo = titulo + ("..." if len(solicitud.mensaje.strip()) > 30 else "")
 
     db.commit()
-    return mensaje_para_ia, historial_previo
+    return solicitud.mensaje, historial_previo, adjuntos
 
 
 @app.post("/api/chat", response_model=RespuestaChat)
@@ -976,14 +1463,9 @@ def chat(solicitud: SolicitudChat, db: Session = Depends(get_db)):
     if conversacion is None:
         raise HTTPException(status_code=404, detail="Conversación no encontrada")
 
-    mensaje_para_ia, historial_previo = _preparar_mensaje_usuario(solicitud, conversacion, db)
+    mensaje_para_ia, historial_previo, adjuntos = _preparar_mensaje_usuario(solicitud, conversacion, db)
 
-    texto, proveedor = generar_respuesta_ia(
-        mensaje_para_ia,
-        historial_previo,
-        imagen_base64=solicitud.imagen_base64,
-        imagen_mime=solicitud.imagen_mime,
-    )
+    texto, proveedor = generar_respuesta_ia(mensaje_para_ia, historial_previo, **adjuntos)
 
     mensaje_ia = Mensaje(conversacion_id=conversacion.id, rol="assistant", contenido=texto)
     db.add(mensaje_ia)
@@ -1005,16 +1487,14 @@ def chat_stream(solicitud: SolicitudChat, db: Session = Depends(get_db)):
     if conversacion is None:
         raise HTTPException(status_code=404, detail="Conversación no encontrada")
 
-    mensaje_para_ia, historial_previo = _preparar_mensaje_usuario(solicitud, conversacion, db)
+    mensaje_para_ia, historial_previo, adjuntos = _preparar_mensaje_usuario(solicitud, conversacion, db)
     conversacion_id = conversacion.id
-    imagen_base64 = solicitud.imagen_base64
-    imagen_mime = solicitud.imagen_mime
 
     def generador():
         texto_completo = ""
         try:
             for pedazo, _proveedor in generar_respuesta_ia_stream(
-                mensaje_para_ia, historial_previo, imagen_base64=imagen_base64, imagen_mime=imagen_mime
+                mensaje_para_ia, historial_previo, **adjuntos
             ):
                 texto_completo += pedazo
                 yield pedazo
@@ -1045,45 +1525,34 @@ def ejecutar_codigo(solicitud: SolicitudEjecutar):
             status_code=400,
             detail=f"Lenguaje '{solicitud.lenguaje}' no soportado para ejecución.",
         )
+    if len(solicitud.codigo) > MAX_CARACTERES_CODIGO:
+        raise HTTPException(status_code=413, detail="El código es demasiado largo para ejecutarlo aquí.")
 
-    try:
-        runtimes = obtener_runtimes()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"No se pudo contactar a Piston: {e}")
+    motores = [m for m in CODE_RUNNERS if m == "judge0" or (m == "piston" and _piston_configurado())]
+    if not motores:
+        raise HTTPException(status_code=503, detail="No hay ningún motor de ejecución de código configurado.")
 
-    coincidencia = next((r for r in runtimes if r["language"] == lenguaje_normalizado), None)
-    if coincidencia is None:
-        raise HTTPException(
-            status_code=400, detail=f"Piston no tiene runtime para '{lenguaje_normalizado}'."
-        )
+    fallos = []
+    for motor in motores:
+        try:
+            if motor == "judge0":
+                (salida, error), version = _ejecutar_judge0(lenguaje_normalizado, solicitud.codigo, solicitud.stdin)
+            else:
+                (salida, error), version = _ejecutar_piston(lenguaje_normalizado, solicitud.codigo, solicitud.stdin)
+            return RespuestaEjecutar(
+                salida=salida[:MAX_CARACTERES_SALIDA],
+                error=error[:MAX_CARACTERES_SALIDA],
+                lenguaje_usado=lenguaje_normalizado,
+                version_usada=version,
+                motor=motor,
+            )
+        except Exception as e:  # noqa: BLE001
+            fallos.append(f"{motor}: {str(e)[:160]}")
+            print(f"[CodIA] ejecutar código: {motor} falló -> {str(e)[:300]}", flush=True)
 
-    extensiones = {
-        "python": "py", "javascript": "js", "typescript": "ts", "java": "java",
-        "c": "c", "cpp": "cpp", "csharp": "cs", "php": "php", "ruby": "rb", "go": "go",
-    }
-    nombre_archivo = f"main.{extensiones.get(lenguaje_normalizado, 'txt')}"
-
-    try:
-        respuesta = requests.post(
-            f"{PISTON_URL}/execute",
-            json={
-                "language": lenguaje_normalizado,
-                "version": coincidencia["version"],
-                "files": [{"name": nombre_archivo, "content": solicitud.codigo}],
-            },
-            timeout=15,
-        )
-        respuesta.raise_for_status()
-        datos = respuesta.json()
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Error ejecutando el código: {e}")
-
-    run = datos.get("run", {})
-    return RespuestaEjecutar(
-        salida=run.get("stdout", ""),
-        error=run.get("stderr", "") or datos.get("compile", {}).get("stderr", ""),
-        lenguaje_usado=lenguaje_normalizado,
-        version_usada=coincidencia["version"],
+    raise HTTPException(
+        status_code=502,
+        detail="El servicio de ejecución de código no responde ahora mismo (" + "; ".join(fallos) + ").",
     )
 
 
