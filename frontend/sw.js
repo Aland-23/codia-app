@@ -3,7 +3,7 @@
 // instantáneamente y se pueda instalar. El chat en sí sigue necesitando
 // internet, porque las respuestas vienen del backend + Gemini/Groq.
 
-const CACHE_NAME = 'codia-shell-v3';
+const CACHE_NAME = 'codia-shell-v4';
 const ARCHIVOS_A_CACHEAR = [
     './',
     './index.html',
@@ -34,6 +34,10 @@ self.addEventListener('activate', (evento) => {
 self.addEventListener('fetch', (evento) => {
     // Nunca cacheamos las llamadas a la API: siempre deben ir a la red.
     if (evento.request.url.includes('/api/')) return;
+
+    // Pyodide (Python en el navegador) pesa ~10 MB: lo gestiona el caché del
+    // propio navegador, no el del shell de la app.
+    if (new URL(evento.request.url).hostname === 'cdn.jsdelivr.net') return;
 
     // Primero la red (así siempre llega la versión nueva de la app) y, si no
     // hay internet, lo que haya guardado en caché.

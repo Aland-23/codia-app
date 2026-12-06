@@ -175,6 +175,11 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     .btn-corregir:hover { background: #ffb3b3; }
     .btn-corregir:active { transform: scale(0.95); }
     .btn-corregir:disabled { opacity: 0.5; cursor: not-allowed; }
+    .entrada-codigo-wrap { display: none; padding: 6px 10px 8px; border-top: 1px solid var(--borde); }
+    .entrada-codigo-wrap label { display: block; font-size: 11px; color: #9aa0b4; margin-bottom: 4px; }
+    .entrada-codigo { width: 100%; min-height: 40px; resize: vertical; background: rgba(0,0,0,0.28); color: inherit; border: 1px solid var(--borde); border-radius: 6px; padding: 6px 8px; font: 12px 'JetBrains Mono', Consolas, monospace; outline: none; }
+    .entrada-codigo:focus { border-color: rgba(var(--acento-rgb), 0.6); }
+    .pie-salida { padding: 0 10px 6px; font-size: 10.5px; color: #8a90a6; }
 
     .bloque-diagrama { margin: 10px 0; padding: 12px; color: #2b2b2b; background: #f5f5f5; border: 1px solid var(--borde); border-radius: 12px; overflow-x: auto; }
     .bloque-diagrama svg { max-width: 100%; height: auto; animation: fadeSimple 0.6s ease; }
@@ -2394,7 +2399,7 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     }
 
     // ===== Bloque de código (se va llenando mientras CodIA escribe) =====
-    const LENGUAJES_EJECUTABLES = ['python', 'py', 'javascript', 'js', 'typescript', 'ts', 'java', 'c', 'cpp', 'c++', 'csharp', 'c#', 'php', 'ruby', 'rb', 'go'];
+    const LENGUAJES_EJECUTABLES = ['python', 'python3', 'py', 'javascript', 'js', 'node', 'typescript', 'ts', 'java', 'c', 'cpp', 'c++', 'csharp', 'c#', 'php', 'ruby', 'rb', 'go', 'golang'];
 
     // Resaltado de sintaxis ligero (sin librerías): comentarios, textos,
     // números, palabras clave y llamadas a funciones. Construye nodos DOM,
@@ -2432,6 +2437,291 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
         return frag;
     }
 
+    // ===== Ejecutar código desde la propia app =====
+    // Orden: JavaScript (sin APIs de Node) corre directamente en el navegador; lo
+    // demás se manda al servidor (Judge0). Si el servidor no responde, JavaScript y
+    // Python se ejecutan igual en el navegador (Web Worker / Pyodide), así el botón
+    // "Ejecutar" sigue funcionando aunque el servicio externo de código se caiga.
+
+    // --- Worker de JavaScript. Va como función normal para que el navegador revise su
+    // sintaxis, y se convierte a texto para crear el Worker. Corre aislado: sin acceso
+    // a la página, cookies ni localStorage, y con la red desactivada.
+    function workerJS() {
+        const LIMITE_SALIDA = 100000;
+        let total = 0, cortado = false;
+        const enviar = (s) => {
+            if (total >= LIMITE_SALIDA) {
+                if (!cortado) { cortado = true; self.postMessage({ t: 'out', s: '\n[salida cortada: demasiado larga]\n' }); }
+                return;
+            }
+            total += s.length;
+            self.postMessage({ t: 'out', s });
+        };
+        const inspect = (v, nivel, visto) => {
+            if (typeof v === 'string') return nivel ? "'" + v.replace(/'/g, "\\'") + "'" : v;
+            if (typeof v === 'function') return '[Function' + (v.name ? ': ' + v.name : ' (anonymous)') + ']';
+            if (typeof v === 'bigint') return v + 'n';
+            if (typeof v === 'symbol') return v.toString();
+            if (v === null || typeof v !== 'object') return String(v);
+            if (visto.has(v)) return '[Circular]';
+            if (v instanceof Error) return v.stack || String(v);
+            if (nivel > 2) return Array.isArray(v) ? '[Array]' : '[Object]';
+            visto.add(v);
+            let r;
+            if (Array.isArray(v)) {
+                r = v.length ? '[ ' + v.map((x) => inspect(x, nivel + 1, visto)).join(', ') + ' ]' : '[]';
+            } else if (v instanceof Map) {
+                r = 'Map(' + v.size + ') { ' + Array.from(v).map(([k, x]) => inspect(k, nivel + 1, visto) + ' => ' + inspect(x, nivel + 1, visto)).join(', ') + ' }';
+            } else if (v instanceof Set) {
+                r = 'Set(' + v.size + ') { ' + Array.from(v).map((x) => inspect(x, nivel + 1, visto)).join(', ') + ' }';
+            } else {
+                const ks = Object.keys(v);
+                r = ks.length ? '{ ' + ks.map((k) => k + ': ' + inspect(v[k], nivel + 1, visto)).join(', ') + ' }' : '{}';
+            }
+            visto.delete(v);
+            return r;
+        };
+        const fmt = (args) => args.map((v) => inspect(v, 0, new Set())).join(' ');
+
+        self.onmessage = async (ev) => {
+            const { codigo, stdin } = ev.data;
+            const entradas = stdin ? String(stdin).split(/\r?\n/) : [];
+            const setTimeoutOriginal = self.setTimeout.bind(self);
+            const clearTimeoutOriginal = self.clearTimeout.bind(self);
+
+            // sin red: este código lo escribió una IA y no debe poder llamar a ningún sitio
+            for (const n of ['fetch', 'XMLHttpRequest', 'WebSocket', 'EventSource', 'importScripts', 'indexedDB', 'caches']) {
+                try { Object.defineProperty(self, n, { value: undefined, configurable: true, writable: true }); } catch (_) {}
+            }
+            const poner = (n, v) => { try { Object.defineProperty(self, n, { value: v, configurable: true, writable: true }); } catch (_) { self[n] = v; } };
+            poner('console', {
+                log: (...a) => enviar(fmt(a) + '\n'), info: (...a) => enviar(fmt(a) + '\n'),
+                debug: (...a) => enviar(fmt(a) + '\n'), error: (...a) => enviar(fmt(a) + '\n'),
+                warn: (...a) => enviar(fmt(a) + '\n'), table: (d) => enviar(fmt([d]) + '\n'),
+                clear: () => {}, group: () => {}, groupEnd: () => {}, time: () => {}, timeEnd: () => {},
+            });
+            poner('prompt', (m) => {
+                const l = entradas.shift();
+                enviar(String(m === undefined ? '' : m) + (l === undefined ? '' : l) + '\n');
+                return l === undefined ? null : l;
+            });
+            poner('alert', (m) => enviar(String(m) + '\n'));
+            poner('confirm', () => true);
+
+            // esperar a los setTimeout pendientes antes de dar el programa por terminado
+            const activos = new Set();
+            let fallo = null;
+            const guardar = (e) => { if (!fallo) fallo = e; };
+            poner('setTimeout', (fn, ms, ...args) => {
+                const id = setTimeoutOriginal(() => {
+                    activos.delete(id);
+                    try { if (typeof fn === 'function') fn(...args); } catch (e) { guardar(e); }
+                }, ms);
+                activos.add(id);
+                return id;
+            });
+            poner('clearTimeout', (id) => { activos.delete(id); clearTimeoutOriginal(id); });
+            self.addEventListener('unhandledrejection', (e) => { e.preventDefault(); guardar(e.reason); });
+
+            try {
+                const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+                await new AsyncFunction(codigo)();
+                await new Promise((r) => setTimeoutOriginal(r, 20)); // deja que se reporten promesas rechazadas que nadie esperó
+                while (activos.size && !fallo) await new Promise((r) => setTimeoutOriginal(r, 15));
+            } catch (e) { guardar(e); }
+
+            let error = '';
+            if (fallo) {
+                const nombre = (fallo && fallo.name) || 'Error';
+                const mensaje = fallo && fallo.message !== undefined ? fallo.message : String(fallo);
+                error = nombre + ': ' + mensaje;
+                const pos = fallo && typeof fallo.stack === 'string' ? fallo.stack.match(/(?:^|[\s,(>])(?:<anonymous>|AsyncFunction):(\d+):\d+/) : null;
+                if (pos && Number(pos[1]) > 2) error += ' (línea ' + (Number(pos[1]) - 2) + ')';
+                if (/\b(require|process|module|Buffer|exports) is not defined/.test(mensaje)) {
+                    error += '\nEste código usa funciones de Node.js que no existen en el navegador; solo puede ejecutarse en el servidor.';
+                }
+            }
+            self.postMessage({ t: 'fin', error });
+        };
+    }
+
+    // --- Worker de Python (Pyodide = CPython compilado a WebAssembly). Se carga la
+    // primera vez que se necesita (~10 MB, luego queda en caché del navegador).
+    function workerPython() {
+        const BASE = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/';
+        let pyodide = null, cargando = null;
+        const PRELUDIO = [
+            'import builtins, json, sys',
+            '__lineas__ = json.loads(__stdin_json__)',
+            'def __input__(prompt=""):',
+            '    sys.stdout.write(str(prompt))',
+            '    if not __lineas__:',
+            '        raise EOFError("EOF when reading a line")',
+            '    linea = __lineas__.pop(0)',
+            '    sys.stdout.write(linea + "\\n")',
+            '    return linea',
+            'builtins.input = __input__',
+        ].join('\n');
+        // El error de Pyodide trae líneas internas de su propio código; dejamos solo las del programa.
+        const limpiar = (msg) => {
+            const res = [];
+            let omitir = false;
+            for (const l of msg.split('\n')) {
+                if (/^\s*File "(\/lib\/python|[^"]*_pyodide)/.test(l)) { omitir = true; continue; }
+                if (omitir && /^\s{4,}/.test(l)) continue;
+                omitir = false;
+                res.push(l.replace('File "<exec>"', 'File "main.py"'));
+            }
+            return res.join('\n').trim();
+        };
+        self.onmessage = async (ev) => {
+            const { codigo, stdin } = ev.data;
+            let ns = null;
+            try {
+                if (!pyodide) {
+                    self.postMessage({ t: 'estado', s: 'Cargando Python en tu navegador (solo la primera vez, ~10 MB)…' });
+                    if (!cargando) {
+                        if (typeof loadPyodide === 'undefined') importScripts(BASE + 'pyodide.js');
+                        cargando = loadPyodide({ indexURL: BASE });
+                    }
+                    try { pyodide = await cargando; } catch (e) { cargando = null; throw e; }
+                }
+                self.postMessage({ t: 'estado', s: 'Ejecutando…' });
+                try { await pyodide.loadPackagesFromImports(codigo); } catch (_) {}
+                ns = pyodide.globals.get('dict')();
+                ns.set('__name__', '__main__');
+                ns.set('__stdin_json__', JSON.stringify(stdin ? String(stdin).split(/\r?\n/) : []));
+                pyodide.setStdout({ batched: (s) => self.postMessage({ t: 'out', s: s + '\n' }) });
+                pyodide.setStderr({ batched: (s) => self.postMessage({ t: 'out', s: s + '\n' }) });
+                pyodide.runPython(PRELUDIO, { globals: ns });
+                self.postMessage({ t: 'inicio' });
+                await pyodide.runPythonAsync(codigo, { globals: ns });
+                self.postMessage({ t: 'fin', error: '' });
+            } catch (e) {
+                self.postMessage({ t: 'fin', error: limpiar(String(e && e.message ? e.message : e)) });
+            } finally {
+                try { if (ns) ns.destroy(); } catch (_) {}
+            }
+        };
+    }
+
+    const crearWorker = (fn) => {
+        const url = URL.createObjectURL(new Blob(['(' + fn.toString() + ')()'], { type: 'text/javascript' }));
+        const w = new Worker(url);
+        w.__url = url;
+        return w;
+    };
+
+    function ejecutarJSEnNavegador(codigo, stdin) {
+        const LIMITE_MS = 8000;
+        return new Promise((resolve) => {
+            let w, salida = '', terminado = false;
+            const cerrar = (error) => {
+                if (terminado) return;
+                terminado = true;
+                clearTimeout(reloj);
+                if (w) { w.terminate(); URL.revokeObjectURL(w.__url); }
+                resolve({ salida, error: error || '' });
+            };
+            const reloj = setTimeout(() => cerrar(`⏱ Tiempo límite excedido (${LIMITE_MS / 1000} s): ¿hay un bucle infinito?`), LIMITE_MS);
+            try { w = crearWorker(workerJS); } catch (e) { cerrar('Tu navegador no permite ejecutar código aquí: ' + e.message); return; }
+            w.onmessage = (ev) => {
+                const m = ev.data;
+                if (m.t === 'out') salida += m.s;
+                else if (m.t === 'fin') cerrar(m.error);
+            };
+            w.onerror = (ev) => { if (ev.preventDefault) ev.preventDefault(); cerrar(ev.message || 'Error al ejecutar el código'); };
+            w.postMessage({ codigo, stdin: stdin || '' });
+        });
+    }
+
+    let workerPy = null; // se reutiliza: Pyodide tarda en cargar y no conviene repetirlo
+    function ejecutarPythonEnNavegador(codigo, stdin, alEstado) {
+        const LIMITE_CARGA_MS = 120000, LIMITE_EJECUCION_MS = 10000;
+        return new Promise((resolve) => {
+            let salida = '', terminado = false, reloj = null;
+            try { if (!workerPy) workerPy = crearWorker(workerPython); }
+            catch (e) { resolve({ salida: '', error: 'Tu navegador no permite ejecutar código aquí: ' + e.message }); return; }
+            const w = workerPy;
+            const cerrar = (error, matar) => {
+                if (terminado) return;
+                terminado = true;
+                clearTimeout(reloj);
+                w.onmessage = null; w.onerror = null;
+                if (matar) { w.terminate(); URL.revokeObjectURL(w.__url); if (workerPy === w) workerPy = null; }
+                resolve({ salida, error: error || '' });
+            };
+            const poner = (ms, msg) => { clearTimeout(reloj); reloj = setTimeout(() => cerrar(msg, true), ms); };
+            poner(LIMITE_CARGA_MS, 'No se pudo cargar Python en el navegador (¿conexión lenta?). Inténtalo de nuevo.');
+            w.onmessage = (ev) => {
+                const m = ev.data;
+                if (m.t === 'estado') { if (alEstado) alEstado(m.s); }
+                else if (m.t === 'inicio') poner(LIMITE_EJECUCION_MS, `⏱ Tiempo límite excedido (${LIMITE_EJECUCION_MS / 1000} s): ¿hay un bucle infinito?`);
+                else if (m.t === 'out') salida += m.s;
+                else if (m.t === 'fin') cerrar(m.error);
+            };
+            w.onerror = (ev) => cerrar('No se pudo iniciar Python en el navegador: ' + (ev.message || 'error de carga (¿sin internet?)'), true);
+            w.postMessage({ codigo, stdin: stdin || '' });
+        });
+    }
+
+    async function ejecutarEnServidor(lenguaje, codigo, stdin) {
+        const ctrl = new AbortController();
+        const reloj = setTimeout(() => ctrl.abort(), 45000); // el servidor gratuito puede tardar en despertar
+        try {
+            const res = await fetch(`${API_URL}/api/ejecutar-codigo`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ lenguaje, codigo, stdin: stdin || '' }),
+                signal: ctrl.signal,
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || `Error del servidor (${res.status})`);
+            return data;
+        } catch (e) {
+            if (e.name === 'AbortError') throw new Error('El servidor tardó demasiado en responder.');
+            throw e;
+        } finally {
+            clearTimeout(reloj);
+        }
+    }
+
+    // Programas de JavaScript que dependen de Node (require, process...) no pueden correr en el navegador.
+    const usaNode = (codigo) => /\brequire\s*\(|^\s*import\s[^;]*\sfrom\s|^\s*import\s+['"]|\bprocess\.(stdin|stdout|argv|env|exit)|\bmodule\.exports|\bBuffer\b|\bfs\./m.test(codigo);
+
+    // ¿El programa le pide datos al usuario? Entonces mostramos la cajita de "entrada".
+    const PIDE_ENTRADA = {
+        python: /\binput\s*\(|sys\.stdin/, javascript: /\bprompt\s*\(/,
+        java: /\bScanner\b|BufferedReader|System\.in\b/, c: /\bscanf\s*\(|\bgets\s*\(|\bfgets\s*\(|\bgetchar\s*\(/,
+        cpp: /\bcin\s*>>|\bgetline\s*\(|\bscanf\s*\(/, csharp: /Console\.Read/, php: /\bfgets\s*\(\s*STDIN|\breadline\s*\(|\bfscanf\s*\(/,
+        ruby: /\bgets\b/, go: /fmt\.Scan|os\.Stdin/, typescript: /\bprompt\s*\(|readline/,
+    };
+    const CLAVE_LENGUAJE = { py: 'python', python3: 'python', js: 'javascript', node: 'javascript', ts: 'typescript', 'c++': 'cpp', 'c#': 'csharp', rb: 'ruby', golang: 'go' };
+    const claveLenguaje = (l) => { const x = (l || '').toLowerCase(); return CLAVE_LENGUAJE[x] || x; };
+    const necesitaEntrada = (codigo, lenguaje) => { const re = PIDE_ENTRADA[claveLenguaje(lenguaje)]; return !!re && re.test(codigo); };
+
+    let servidorCodigoCaidoHasta = 0; // si el servidor falló hace poco, no insistimos con él (JS y Python)
+    async function ejecutarCodigoCodIA(lenguaje, codigo, stdin, alEstado) {
+        const clave = claveLenguaje(lenguaje);
+        const esJS = clave === 'javascript', esPy = clave === 'python';
+        const enNavegador = async (motor) => {
+            const r = esJS ? await ejecutarJSEnNavegador(codigo, stdin) : await ejecutarPythonEnNavegador(codigo, stdin, alEstado);
+            return { ...r, motor };
+        };
+        if (esJS && !usaNode(codigo)) return enNavegador('Ejecutado en tu navegador');
+        if ((esJS || esPy) && Date.now() < servidorCodigoCaidoHasta) {
+            return enNavegador('Ejecutado en tu navegador (el servidor de código no está disponible ahora)');
+        }
+        try {
+            const r = await ejecutarEnServidor(lenguaje, codigo, stdin);
+            return { salida: r.salida || '', error: r.error || '', motor: 'Ejecutado en el servidor' + (r.version_usada ? ' · ' + r.version_usada : '') };
+        } catch (e) {
+            if (!esJS && !esPy) throw e;
+            servidorCodigoCaidoHasta = Date.now() + 5 * 60 * 1000;
+            if (alEstado) alEstado('El servidor de código no responde; ejecutando en tu navegador…');
+            return enNavegador('Ejecutado en tu navegador (el servidor de código no respondió)');
+        }
+    }
+
     function crearBloqueCodigo(lenguaje) {
         let codigo = '';
         const contenedor = document.createElement('div');
@@ -2467,28 +2757,58 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
         pre.appendChild(code);
         contenedor.appendChild(pre);
 
+        // Cajita para los datos que el programa pide con input(), Scanner, scanf...
+        const entradaWrap = document.createElement('div');
+        entradaWrap.className = 'entrada-codigo-wrap';
+        const entradaEtiqueta = document.createElement('label');
+        entradaEtiqueta.textContent = '⌨ Entrada del programa (una línea por cada dato que pida)';
+        const entrada = document.createElement('textarea');
+        entrada.className = 'entrada-codigo';
+        entrada.rows = 2;
+        entrada.spellcheck = false;
+        entrada.placeholder = 'Ej.:\nAna\n15';
+        entradaWrap.appendChild(entradaEtiqueta);
+        entradaWrap.appendChild(entrada);
+        contenedor.appendChild(entradaWrap);
+
         let cerrado = false;
         const puedeEjecutar = () => cerrado && soportado && capacidades.ejecutar_codigo_disponible;
+        const actualizarEntrada = () => {
+            entradaWrap.style.display = (cerrado && soportado && necesitaEntrada(codigo, lenguaje)) ? 'block' : 'none';
+        };
 
         btnEjecutar.addEventListener('click', async () => {
             btnEjecutar.disabled = true;
             btnEjecutar.textContent = 'Ejecutando...';
             let salidaDiv = contenedor.querySelector('.salida-codigo');
             if (!salidaDiv) { salidaDiv = document.createElement('div'); salidaDiv.className = 'salida-codigo'; contenedor.appendChild(salidaDiv); }
+            salidaDiv.className = 'salida-codigo';
+            salidaDiv.textContent = '';
             const btnCorregirPrevio = contenedor.querySelector('.btn-corregir');
             if (btnCorregirPrevio) btnCorregirPrevio.remove();
+            const piePrevio = contenedor.querySelector('.pie-salida');
+            if (piePrevio) piePrevio.remove();
 
             try {
-                const res = await fetch(`${API_URL}/api/ejecutar-codigo`, {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ lenguaje, codigo }),
+                const data = await ejecutarCodigoCodIA(lenguaje, codigo, entrada.value, (estadoTxt) => {
+                    salidaDiv.className = 'salida-codigo';
+                    salidaDiv.textContent = estadoTxt;
                 });
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.detail || 'Error al ejecutar');
 
                 if (data.error) {
                     salidaDiv.className = 'salida-codigo err';
-                    salidaDiv.textContent = data.error;
+                    salidaDiv.textContent = (data.salida ? data.salida.replace(/\n?$/, '\n') : '') + data.error;
+                } else {
+                    salidaDiv.className = 'salida-codigo ok';
+                    salidaDiv.textContent = data.salida || '(sin salida)';
+                }
+                if (data.motor) {
+                    const pie = document.createElement('div');
+                    pie.className = 'pie-salida';
+                    pie.textContent = '⚙ ' + data.motor;
+                    contenedor.appendChild(pie);
+                }
+                if (data.error) {
                     const btnCorregir = document.createElement('button');
                     btnCorregir.className = 'btn-corregir';
                     btnCorregir.textContent = '🩹 Corregir con IA';
@@ -2499,9 +2819,6 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
                         enviarMensajeInterno(promptInterno, '🩹 Pedí que CodIA corrija este error');
                     });
                     contenedor.appendChild(btnCorregir);
-                } else {
-                    salidaDiv.className = 'salida-codigo ok';
-                    salidaDiv.textContent = data.salida || '(sin salida)';
                 }
             } catch (e) {
                 salidaDiv.className = 'salida-codigo err';
@@ -2516,40 +2833,89 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
         return {
             el: contenedor,
             codeEl: code,
-            set(c) { codigo = c; code.replaceChildren(resaltar(c.replace(/\n$/, ''), lenguaje.toLowerCase())); },
+            set(c) { codigo = c; code.replaceChildren(resaltar(c.replace(/\n$/, ''), lenguaje.toLowerCase())); actualizarEntrada(); },
             estado(yaCerrado) { // true cuando llegó el ``` de cierre
                 if (cerrado === yaCerrado) return;
                 cerrado = yaCerrado;
                 contenedor.classList.toggle('abierto', !cerrado);
                 if (cerrado && !reducirMovimiento) { contenedor.classList.add('cierre'); setTimeout(() => contenedor.classList.remove('cierre'), 950); }
                 btnEjecutar.disabled = !puedeEjecutar();
+                actualizarEntrada();
             },
         };
     }
 
     // ===== Funciones compartidas: procesar un archivo venga de donde venga
     // (el selector de archivos, pegar con Ctrl+V, o arrastrar y soltar) =====
-    function procesarArchivoImagen(archivo) {
-        documentoPendiente = null;
-        const lector = new FileReader();
-        lector.onload = () => {
-            const base64 = lector.result.split(',')[1];
-            imagenPendiente = { base64, mime: archivo.type, nombre: archivo.name || 'imagen-pegada.png' };
-            previewAdjuntoThumb.src = lector.result;
-            previewAdjuntoThumb.style.display = 'block';
-            previewAdjuntoNombre.textContent = archivo.name || 'Imagen pegada';
-            mostrarBarra(previewAdjunto, true);
-            userInput.focus();
+    // Las fotos del celular pesan varios MB: se reducen antes de subirlas (más rápido,
+    // y evita que el servidor o Gemini las rechacen por tamaño). Las imágenes pequeñas
+    // se mandan tal cual. Si el navegador no puede decodificar el formato (p. ej. HEIC
+    // en Chrome de escritorio), se manda el archivo original.
+    const MAX_ADJUNTO_BYTES = 12 * 1024 * 1024;
+    const leerComoDataURL = (archivo) => new Promise((res, rej) => {
+        const l = new FileReader();
+        l.onload = () => res(l.result);
+        l.onerror = () => rej(l.error);
+        l.readAsDataURL(archivo);
+    });
+    const cargarImagenDesde = (archivo) => new Promise((res, rej) => {
+        const url = URL.createObjectURL(archivo);
+        const img = new Image();
+        img.onload = () => { URL.revokeObjectURL(url); res(img); };
+        img.onerror = () => { URL.revokeObjectURL(url); rej(new Error('no se pudo decodificar')); };
+        img.src = url;
+    });
+    async function prepararImagen(archivo) {
+        const original = async () => {
+            if (archivo.size > MAX_ADJUNTO_BYTES) { alert('Esa imagen pesa demasiado (máximo 12 MB). Prueba con otra.'); return null; }
+            const dataUrl = await leerComoDataURL(archivo);
+            return { dataUrl, base64: dataUrl.split(',')[1], mime: archivo.type || 'image/jpeg' };
         };
-        lector.readAsDataURL(archivo);
+        try {
+            const img = await cargarImagenDesde(archivo);
+            const lado = Math.max(img.naturalWidth, img.naturalHeight);
+            if (!lado) throw new Error('imagen vacía');
+            if (['image/jpeg', 'image/png', 'image/webp'].includes(archivo.type) && archivo.size <= 1500000 && lado <= 1800) {
+                return await original();
+            }
+            const escala = Math.min(1, 1800 / lado);
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.round(img.naturalWidth * escala);
+            canvas.height = Math.round(img.naturalHeight * escala);
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff'; // JPEG no tiene transparencia: los PNG transparentes quedan sobre blanco
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+            return { dataUrl, base64: dataUrl.split(',')[1], mime: 'image/jpeg' };
+        } catch (e) {
+            return await original();
+        }
     }
 
+    async function procesarArchivoImagen(archivo) {
+        documentoPendiente = null;
+        const p = await prepararImagen(archivo);
+        inputImagen.value = ''; // permite volver a elegir el mismo archivo
+        if (!p) return;
+        imagenPendiente = { base64: p.base64, mime: p.mime, nombre: archivo.name || 'imagen-pegada.png' };
+        previewAdjuntoThumb.src = p.dataUrl;
+        previewAdjuntoThumb.style.display = 'block';
+        previewAdjuntoNombre.textContent = archivo.name || 'Imagen pegada';
+        mostrarBarra(previewAdjunto, true);
+        userInput.focus();
+    }
+
+    const MIME_DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     function procesarArchivoDocumento(archivo) {
+        inputDocumento.value = ''; // permite volver a elegir el mismo archivo
+        if (archivo.size > MAX_ADJUNTO_BYTES) { alert('Ese documento pesa más de 12 MB. Prueba con uno más liviano.'); return; }
         imagenPendiente = null;
         const lector = new FileReader();
         lector.onload = () => {
             const base64 = lector.result.split(',')[1];
-            documentoPendiente = { base64, mime: archivo.type, nombre: archivo.name };
+            const esPdf = (archivo.name || '').toLowerCase().endsWith('.pdf');
+            documentoPendiente = { base64, mime: archivo.type || (esPdf ? 'application/pdf' : MIME_DOCX), nombre: archivo.name };
             previewAdjuntoThumb.style.display = 'none';
             previewAdjuntoNombre.textContent = '📄 ' + archivo.name;
             mostrarBarra(previewAdjunto, true);
