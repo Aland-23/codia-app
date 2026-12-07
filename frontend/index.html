@@ -667,7 +667,7 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     // window.CODIA_API_URL = 'http://127.0.0.1:8000' antes de este script
     // (127.0.0.1 y no 'localhost': en Windows 'localhost' puede resolver a
     // IPv6 y dar "Failed to fetch" aunque el servidor esté corriendo).
-    const API_URL = window.CODIA_API_URL || 'https://codia-backend.onrender.com';
+    const API_URL = window.CODIA_API_URL || 'http://127.0.0.1:8000';
 
     if (window.mermaid) mermaid.initialize({
         startOnLoad: false, theme: 'base', securityLevel: 'strict',
