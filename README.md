@@ -154,47 +154,100 @@ fuera de `localhost`):
 - **iPhone (Safari):** botón compartir → "Agregar a pantalla de inicio".
 - **Windows/Mac/Linux (Chrome/Edge):** ícono de instalar (⊕) en la barra de direcciones.
 
-## Cómo desplegarla para que cualquiera la use (no solo tú en localhost)
+## Arquitectura de CodIA: modo local y modo público
 
-1. **Backend en Render** — dos formas, elige una:
-   - **Con Blueprint (recomendado, evita errores de configuración):** en
-     Render, "New +" → "Blueprint" → conecta tu repo de GitHub. Render lee
-     el archivo `render.yaml` de la raíz del proyecto y configura solo la
-     carpeta (`backend/`), el build y el comando de arranque. Solo te va a
-     pedir que pegues `GEMINI_API_KEYS` y `GROQ_API_KEYS` (una o varias claves separadas por comas) la primera vez.
-   - **Manual:** "New +" → "Web Service" → conecta el repo → configura a mano:
-     - **Root Directory:** `backend`
-     - **Build Command:** `pip install -r requirements.txt`
-     - **Start Command:** `uvicorn app:app --host 0.0.0.0 --port $PORT`
-       (⚠️ usa `$PORT`, no `8000` — Render asigna el puerto dinámicamente;
-       con un puerto fijo el servicio nunca llega a responder)
-     - **Environment → Add Environment Variable:** `GEMINI_API_KEYS` y
-       `GROQ_API_KEYS` con tus claves separadas por comas (nunca las subas en `.env` al repo —
-       tu `.gitignore` ya lo excluye).
-   - **Base de datos (ya viene resuelta en el `render.yaml`):** el Blueprint
-     crea también una base de datos Postgres gratuita (`codia-db`) y la
-     conecta sola al backend mediante la variable `DATABASE_URL` — ya no
-     depende del disco del servicio, así que las conversaciones sobreviven
-     a los redeploys y a que el servicio se duerma. Si desplegaste
-     manualmente en vez de con Blueprint, crea tú mismo una base "PostgreSQL"
-     en Render y pega su "Internal Database URL" como variable de entorno
-     `DATABASE_URL` en el web service.
-     ⚠️ El Postgres gratuito de Render **expira a los 30 días** si no lo
-     conviertes a un plan pago — para un proyecto de grado de corto plazo
-     está perfecto, pero si necesitas que dure más, revisa la fecha de
-     expiración en el dashboard de esa base de datos.
-   - **Uploads (imágenes/documentos) siguen sin ser persistentes:**
-     `backend/uploads/` vive en el disco del servicio, no en la base de
-     datos, así que las imágenes generadas o subidas sí se siguen borrando
-     en cada redeploy/reinicio. Si esto te importa, el siguiente paso sería
-     subirlas a un storage externo (ej. Cloudinary o un bucket S3 gratuito)
-     en vez de a disco local.
-2. **Frontend:** despliega la carpeta `frontend/` en Vercel, Netlify o
-   GitHub Pages (cualquiera te da HTTPS gratis, necesario para que la PWA
-   sea instalable).
-3. En `frontend/index.html`, cambia la constante `API_URL` (o define
-   `window.CODIA_API_URL` antes de cargar el script) para que apunte a la
-   URL pública de tu backend en vez de `127.0.0.1:8000`.
+CodIA conserva **un solo frontend y un solo backend**. La interfaz selecciona
+el backend automáticamente según dónde se abra:
+
+- **Local:** si abres `http://localhost:5500`, conecta con
+  `http://127.0.0.1:8000` y guarda los datos en `backend/codia.db` (SQLite).
+- **Público:** si abres la web publicada, conecta con el backend HTTPS definido
+  como valor público en `frontend/index.html`. La base de datos recomendada es
+  PostgreSQL en Neon, usando `DATABASE_URL` como variable privada del backend.
+- **Prueba desde la web pública contra tu PC:** puedes abrir la web con
+  `?api=https://TU-TUNEL.trycloudflare.com`. La dirección se guarda en ese
+  navegador. `?api=reset` borra la selección manual y vuelve al backend automático.
+- También puedes fijar una URL antes del script mediante `window.CODIA_API_URL`.
+
+### 1. Ejecutar CodIA localmente
+
+En una terminal:
+
+```bash
+cd backend
+python -m venv venv
+# Windows:
+venv\Scripts\activate
+# macOS/Linux:
+# source venv/bin/activate
+pip install -r requirements.txt
+# Copia .env.example a .env y configura tus claves privadas
+uvicorn app:app --reload --host 127.0.0.1 --port 8000
+```
+
+En otra terminal:
+
+```bash
+cd frontend
+python -m http.server 5500
+```
+
+Abre `http://localhost:5500`. En este modo CodIA usa SQLite local y no necesita
+una base de datos de Internet. Si el archivo `backend/.env` contiene un
+`DATABASE_URL` antiguo, elimínalo para que se use SQLite.
+
+### 2. Publicar el backend
+
+1. Sube el repositorio a GitHub **sin incluir `.env`, `codia.db`, `uploads/`,
+   `venv/` ni claves API**.
+2. En Render, crea un Web Service usando el Blueprint `render.yaml` o configura:
+   - Root Directory: `backend`
+   - Build Command: `pip install -r requirements.txt`
+   - Start Command: `uvicorn app:app --host 0.0.0.0 --port $PORT`
+3. Configura las variables privadas `GEMINI_API_KEYS`, `GROQ_API_KEYS` y
+   `DATABASE_URL`. La última debe ser la URL PostgreSQL de Neon. Configura también
+   `JUDGE0_URL` si usarás un ejecutor distinto del predeterminado.
+4. En `frontend/index.html`, confirma que `API_PUBLICA` apunte a la URL HTTPS
+   real del backend que Render asignó. Después vuelve a publicar el frontend.
+
+### 3. Crear la base de datos pública en Neon
+
+1. Crea un proyecto PostgreSQL en Neon.
+2. Copia la cadena de conexión (incluye usuario, contraseña, host y nombre de BD).
+3. En Render, pega esa cadena como variable `DATABASE_URL`.
+4. No pegues la cadena en el frontend, en GitHub ni en este README.
+
+El backend ya normaliza URLs `postgres://` y usa SQLAlchemy para SQLite y
+PostgreSQL. En local, si `DATABASE_URL` no existe, usa `backend/codia.db`.
+
+### 4. Ejecución de código dentro de CodIA
+
+- JavaScript que usa APIs del navegador se ejecuta en un Web Worker del frontend.
+- Python puede ejecutarse en el navegador mediante Pyodide.
+- JavaScript que necesita Node.js y lenguajes como C, C++, Java, C#, PHP, Ruby,
+  Go y TypeScript usan el endpoint `/api/ejecutar-codigo` del backend y el motor
+  Judge0 configurado.
+- Si el backend no responde, JavaScript y Python pueden recurrir al navegador;
+  los demás lenguajes necesitan que el servicio de ejecución esté disponible.
+
+Judge0 CE público es un servicio compartido y puede tener límites o periodos de
+indisponibilidad. Para una demostración de grado más fiable, conviene desplegar
+una instancia propia de Judge0 o contratar un servicio con cuota garantizada.
+No ejecutes código de usuarios directamente en el proceso de FastAPI.
+
+### 5. Prueba pública desde tu computadora
+
+Para que la web pública pueda llegar a tu backend local, expón el puerto 8000
+mediante un túnel HTTPS (por ejemplo, Cloudflare Tunnel) y abre la web con:
+
+```text
+https://TU-WEB-PUBLICA/?api=https://TU-TUNEL.trycloudflare.com
+```
+
+Esto sirve para pruebas, no como alojamiento permanente: tu PC y el túnel deben
+permanecer encendidos.
+
+---
 
 ## Publicarla en Google Play Store y Apple App Store
 
@@ -212,8 +265,8 @@ propia computadora — no se pueden ejecutar en este chat.
 
 1. Despliega el `backend/` en un servicio con HTTPS (Render, Railway,
    Fly.io) — ver sección anterior.
-2. En `mobile/www/index.html`, reemplaza `API_URL` por la URL pública real
-   de ese backend.
+2. `mobile/www/` se mantiene sincronizado con `frontend/`; si cambias el
+   backend, configura `window.CODIA_API_URL` en el frontend antes de compilar.
 3. Ten a mano un ícono cuadrado de tu app en **1024×1024px PNG** (puedes
    partir del `icon.svg` incluido, exportado a PNG con cualquier editor).
 

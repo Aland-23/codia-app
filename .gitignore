@@ -17,3 +17,6 @@ mobile/ios/
 # y las imágenes/mensajes de la gente que use la app no deben ir a GitHub)
 backend/codia.db
 backend/uploads/
+
+# Configuracion local de VS Code
+.vscode/

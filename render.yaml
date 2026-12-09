@@ -5,12 +5,6 @@
 #
 # Documentación: https://render.com/docs/blueprint-spec
 
-databases:
-  - name: codia-db
-    plan: free
-    databaseName: codia
-    user: codia
-
 services:
   - type: web
     name: codia-backend
@@ -37,12 +31,12 @@ services:
       - key: GROQ_CHAT_MODEL
         value: openai/gpt-oss-20b
       - key: GROQ_VISION_MODELS
-        value: qwen/qwen3.8-27b,qwen/qwen3.6-27b,meta-llama/llama-4-scout-17b-16e-instruct
+        value: qwen/qwen3.8-27b,qwen/qwen3.6-27b
       - key: CODE_RUNNERS
-        value: judge0,piston
+        value: judge0
       - key: JUDGE0_URL
         value: https://ce.judge0.com
+      # Pega aquí la URL de conexión de Neon (PostgreSQL).
+      # No creamos Postgres en Render porque su plan gratuito expira.
       - key: DATABASE_URL
-        fromDatabase:
-          name: codia-db
-          property: connectionString
+        sync: false

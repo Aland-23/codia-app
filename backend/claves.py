@@ -76,6 +76,22 @@ def clasificar_error(error: Exception) -> str:
     return "otro"
 
 
+_RE_SERVICIO = re.compile(
+    r"\b(500|502|503|504)\b|timeout|timed out|unavailable|overloaded|high demand|"
+    r"connection|connect error|deadline|temporarily|servererror|internalserver|serviceunavailable",
+    re.IGNORECASE,
+)
+
+
+def es_error_de_servicio(error: Exception) -> bool:
+    """True si el fallo es del SERVICIO (timeout, 5xx, sin conexión, saturación) y no de la
+    clave: en ese caso probar otra clave del mismo proveedor solo suma otra espera, así que
+    conviene pasar directo al siguiente proveedor. Se mira también el NOMBRE de la excepción
+    porque httpx/requests suelen traer el mensaje vacío (p. ej. ReadTimeout)."""
+    texto = f"{type(error).__name__} {error}"
+    return clasificar_error(error) == "otro" and bool(_RE_SERVICIO.search(texto))
+
+
 class PoolClaves:
     def __init__(self, nombre: str, claves: List[str], fabrica_cliente: Callable[[str], object]):
         self.nombre = nombre
@@ -106,9 +122,11 @@ class PoolClaves:
             self._clientes[i] = self._fabrica(self._claves[i])
         return self._clientes[i]
 
-    def orden(self) -> List[int]:
+    def orden(self, incluir_frias: bool = True) -> List[int]:
         """Orden en que se probarán las claves para UNA petición: rotadas
-        (round-robin), con las que están en enfriamiento al final."""
+        (round-robin), con las que están en enfriamiento al final. Con
+        incluir_frias=False las que están en enfriamiento NO se prueban (así no se
+        pierde tiempo golpeando una clave que acaba de dar 429)."""
         ahora = time.time()
         with self._lock:
             n = len(self._claves)
@@ -119,7 +137,7 @@ class PoolClaves:
             rotadas = [(inicio + k) % n for k in range(n)]
             libres = [i for i in rotadas if self._hasta.get(i, 0) <= ahora]
             frias = sorted((i for i in rotadas if self._hasta.get(i, 0) > ahora), key=lambda i: self._hasta[i])
-        return libres + frias
+        return libres + frias if incluir_frias else libres
 
     def penalizar(self, i: int, error: Exception) -> str:
         tipo = clasificar_error(error)
@@ -134,29 +152,41 @@ class PoolClaves:
             print(f"[CodIA] {self.nombre}: clave #{i + 1} en pausa {segundos}s ({tipo})")
         return tipo
 
-    def ejecutar(self, funcion: Callable[[object], object]):
+    def ejecutar(self, funcion: Callable[[object], object],
+                 incluir_frias: bool = True, parar_en_servicio: bool = False):
         """Llama funcion(cliente) con cada clave hasta que una funcione.
-        Si todas fallan, relanza el último error."""
+        Si todas fallan, relanza el último error.
+
+        incluir_frias=False: no prueba las claves en enfriamiento.
+        parar_en_servicio=True: si el error es del servicio (timeout, 5xx), deja de
+        probar claves y relanza (otra clave del mismo proveedor no lo arregla)."""
         ultimo = None
-        for i in self.orden():
+        orden = self.orden(incluir_frias)
+        for i in orden:
             try:
                 return funcion(self._cliente(i))
             except Exception as e:  # noqa: BLE001
                 ultimo = e
                 self.penalizar(i, e)
+                if parar_en_servicio and es_error_de_servicio(e):
+                    break
         if ultimo is not None:
             raise ultimo
+        if self._claves and not orden:
+            raise RuntimeError(f"429 Todas las claves de {self.nombre} están en pausa por límite de uso")
         raise RuntimeError(f"No hay claves de {self.nombre} configuradas")
 
     def ejecutar_stream(
-        self, funcion: Callable[[object], Generator]
+        self, funcion: Callable[[object], Generator],
+        incluir_frias: bool = True, parar_en_servicio: bool = False,
     ) -> Generator[Tuple[str, int], None, None]:
         """funcion(cliente) debe devolver un generador de texto. Hace failover
         a otra clave SOLO si el error ocurre antes del primer pedazo (después
         ya no se puede 'deshacer' lo que el usuario vio). Produce
         (pedazo, indice_de_clave)."""
         ultimo = None
-        for i in self.orden():
+        orden = self.orden(incluir_frias)
+        for i in orden:
             enviado = False
             try:
                 for pedazo in funcion(self._cliente(i)):
@@ -172,6 +202,10 @@ class PoolClaves:
                     raise
                 ultimo = e
                 self.penalizar(i, e)
+                if parar_en_servicio and es_error_de_servicio(e):
+                    break
         if ultimo is not None:
             raise ultimo
+        if self._claves and not orden:
+            raise RuntimeError(f"429 Todas las claves de {self.nombre} están en pausa por límite de uso")
         raise RuntimeError(f"No hay claves de {self.nombre} configuradas")

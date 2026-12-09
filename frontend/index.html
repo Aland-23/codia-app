@@ -26,7 +26,7 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     /* Paleta del prototipo original: fondo casi negro var(--s0), sidebar var(--s0),
        bordes sutiles y acento azul var(--acento). Esta versión añade un sistema de
        movimiento común (curvas y duraciones) para que todo se sienta fluido. */
-    
+
     * { margin: 0; padding: 0; box-sizing: border-box; font-family: 'Segoe UI', system-ui, Arial, sans-serif; -webkit-tap-highlight-color: transparent; }
     html, body { height: 100%; overscroll-behavior: none; }
     body { display: flex; justify-content: center; align-items: center; background: #000000; }
@@ -171,6 +171,9 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     .salida-codigo { padding: 8px 10px; font-size: 12px; font-family: Consolas, monospace; white-space: pre-wrap; border-top: 1px solid var(--borde); animation: bloqueEntra 0.35s var(--suave); }
     .salida-codigo.ok { color: #8fe3a3; }
     .salida-codigo.err { color: #ff9b9b; }
+    .vista-previa-html { margin: 10px; overflow: hidden; border: 1px solid var(--borde); border-radius: 10px; background: #fff; }
+    .vista-previa-html-titulo { padding: 8px 10px; color: #aab4d6; background: #101522; font-size: 11px; }
+    .vista-previa-html-marco { display: block; width: 100%; min-height: 300px; height: 420px; border: 0; background: #fff; }
     .btn-corregir { margin: 6px 10px 10px; background: #ff9b9b; border: none; color: #1e1e2e; font-weight: 700; border-radius: 6px; padding: 5px 10px; font-size: 11px; cursor: pointer; transition: background 0.2s, transform 0.2s var(--resorte); }
     .btn-corregir:hover { background: #ffb3b3; }
     .btn-corregir:active { transform: scale(0.95); }
@@ -260,7 +263,7 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
        degradado azul→violeta como acento, avatar de CodIA, tipografía Inter,
        bloques de código con colores, pantalla de bienvenida con sugerencias.
        ===================================================================== */
-    
+
     * { font-family: 'Inter', 'Segoe UI', system-ui, Arial, sans-serif; }
     body {
         background:
@@ -330,7 +333,9 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     .bloque-codigo-header button { border: 1px solid var(--borde); background: rgba(255,255,255,0.05); color: #d8def0; border-radius: 8px; padding: 4px 10px; }
     .bloque-codigo-header button:hover:not(:disabled) { background: rgba(124,156,255,0.2); border-color: rgba(124,156,255,0.4); }
     .bloque-codigo pre { padding: 14px 16px; font-family: 'JetBrains Mono', Consolas, 'Courier New', monospace; font-size: 13px; line-height: 1.65; color: #dfe4f7; }
-    .bloque-codigo pre code { font-family: inherit; }
+    .bloque-codigo { max-width: 100%; min-width: 0; overflow: hidden; }
+    .bloque-codigo pre { display: block; width: 100%; max-width: 100%; max-height: 340px; overflow: auto; overscroll-behavior: contain; white-space: pre; scrollbar-width: thin; }
+    .bloque-codigo pre code { font-family: inherit; display: block; min-width: max-content; }
     .tk-c { color: #657196; font-style: italic; } .tk-s { color: #a6e3a1; } .tk-n { color: #ffb86c; }
     .tk-k { color: #c9a0ff; } .tk-f { color: #7cc4ff; } .tk-t { color: #ff9ac1; }
     .salida-codigo { font-family: 'JetBrains Mono', Consolas, monospace; background: rgba(0,0,0,0.25); }
@@ -663,11 +668,33 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
 </div>
 
 <script>
-    // URL del backend. Para probar contra un backend local, define
-    // window.CODIA_API_URL = 'http://127.0.0.1:8000' antes de este script
-    // (127.0.0.1 y no 'localhost': en Windows 'localhost' puede resolver a
-    // IPv6 y dar "Failed to fetch" aunque el servidor esté corriendo).
-    const API_URL = window.CODIA_API_URL || 'http://127.0.0.1:8000';
+    // Selección automática del backend para los dos modos de CodIA:
+    // - En localhost: backend local (FastAPI en el puerto 8000).
+    // - En la web pública: backend desplegado (Render u otro HTTPS).
+    // window.CODIA_API_URL permite fijar una URL al compilar/desplegar.
+    // ?api=https://... permite conectar temporalmente un túnel HTTPS.
+    // ?api=reset borra el túnel guardado y vuelve al valor automático.
+    const API_URL = (function () {
+        const esLocal = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+        const API_PUBLICA = 'https://codia-backend.onrender.com';
+        const API_LOCAL = 'http://127.0.0.1:8000';
+        if (window.CODIA_API_URL) return String(window.CODIA_API_URL).trim().replace(/\/+$/, '');
+        const PERMITIDA = /^(https:\/\/[a-z0-9-]+\.(?:trycloudflare\.com|ngrok-free\.app|ngrok\.app)|http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)$/i;
+        try {
+            const parametro = new URLSearchParams(window.location.search).get('api');
+            if (parametro === 'reset') {
+                localStorage.removeItem('codia_api_url');
+            } else if (parametro) {
+                const candidata = parametro.trim().replace(/\/+$/, '');
+                if (PERMITIDA.test(candidata)) localStorage.setItem('codia_api_url', candidata);
+            }
+            const guardada = localStorage.getItem('codia_api_url');
+            if (guardada && PERMITIDA.test(guardada)) return guardada;
+        } catch (error) {
+            console.warn('[CodIA] No se pudo leer la URL guardada del backend:', error);
+        }
+        return esLocal ? API_LOCAL : API_PUBLICA;
+    })();
 
     if (window.mermaid) mermaid.initialize({
         startOnLoad: false, theme: 'base', securityLevel: 'strict',
@@ -1231,7 +1258,7 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     // Escribe texto con formato en línea (`código`, **negrita**, *cursiva*, <br>)
     // DENTRO de `el`. `base` es la posición de este texto dentro del segmento
     // completo, para reutilizar las marcas de tiempo de cada letra.
-    const PARTES_EN_LINEA = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\s\n][^*\n]*\*|<br\s*\/?>)/i;
+    const PARTES_EN_LINEA = /(`[^`\n]+`|\*\*[\s\S]+?\*\*|\*[^*\s\n][^*\n]*\*|<br\s*\/?>)/i;
     function escribirEnLinea(el, texto, base, marcas, ahora) {
         let buffer = '';
         const volcar = () => { if (buffer) { el.appendChild(document.createTextNode(buffer)); buffer = ''; } };
@@ -2399,7 +2426,7 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     }
 
     // ===== Bloque de código (se va llenando mientras CodIA escribe) =====
-    const LENGUAJES_EJECUTABLES = ['python', 'python3', 'py', 'javascript', 'js', 'node', 'typescript', 'ts', 'java', 'c', 'cpp', 'c++', 'csharp', 'c#', 'php', 'ruby', 'rb', 'go', 'golang'];
+    const LENGUAJES_EJECUTABLES = ['html', 'htm', 'html5', 'python', 'python3', 'py', 'javascript', 'js', 'node', 'typescript', 'ts', 'java', 'c', 'cpp', 'c++', 'csharp', 'c#', 'php', 'ruby', 'rb', 'go', 'golang'];
 
     // Resaltado de sintaxis ligero (sin librerías): comentarios, textos,
     // números, palabras clave y llamadas a funciones. Construye nodos DOM,
@@ -2702,6 +2729,10 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
     let servidorCodigoCaidoHasta = 0; // si el servidor falló hace poco, no insistimos con él (JS y Python)
     async function ejecutarCodigoCodIA(lenguaje, codigo, stdin, alEstado) {
         const clave = claveLenguaje(lenguaje);
+        // HTML se previsualiza en un iframe aislado dentro del chat; no necesita backend.
+        if (['html', 'htm', 'html5'].includes(clave)) {
+            return { salida: 'Vista previa generada dentro de CodIA.', error: '', motor: 'Vista previa aislada en tu navegador', html: true };
+        }
         const esJS = clave === 'javascript', esPy = clave === 'python';
         const enNavegador = async (motor) => {
             const r = esJS ? await ejecutarJSEnNavegador(codigo, stdin) : await ejecutarPythonEnNavegador(codigo, stdin, alEstado);
@@ -2772,7 +2803,11 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
         contenedor.appendChild(entradaWrap);
 
         let cerrado = false;
-        const puedeEjecutar = () => cerrado && soportado && capacidades.ejecutar_codigo_disponible;
+        // HTML se renderiza localmente en un iframe aislado; no depende del backend
+        // ni de que Judge0 esté disponible. Los demás lenguajes sí respetan la
+        // capacidad anunciada por el servidor.
+        const esVistaPreviaHTML = ['html', 'htm', 'html5'].includes(claveLenguaje(lenguaje));
+        const puedeEjecutar = () => cerrado && soportado && (esVistaPreviaHTML || capacidades.ejecutar_codigo_disponible === true);
         const actualizarEntrada = () => {
             entradaWrap.style.display = (cerrado && soportado && necesitaEntrada(codigo, lenguaje)) ? 'block' : 'none';
         };
@@ -2801,6 +2836,29 @@ document.documentElement.setAttribute('data-tema',t);}catch(e){}})();
                 } else {
                     salidaDiv.className = 'salida-codigo ok';
                     salidaDiv.textContent = data.salida || '(sin salida)';
+                }
+                if (data.html) {
+                    let vista = contenedor.querySelector('.vista-previa-html');
+                    if (!vista) {
+                        vista = document.createElement('div');
+                        vista.className = 'vista-previa-html';
+                        const tituloVista = document.createElement('div');
+                        tituloVista.className = 'vista-previa-html-titulo';
+                        tituloVista.textContent = 'Vista previa';
+                        const marco = document.createElement('iframe');
+                        marco.className = 'vista-previa-html-marco';
+                        marco.title = 'Vista previa del código HTML';
+                        marco.setAttribute('sandbox', 'allow-scripts');
+                        marco.setAttribute('referrerpolicy', 'no-referrer');
+                        vista.append(tituloVista, marco);
+                        contenedor.appendChild(vista);
+                    }
+                    const marco = vista.querySelector('iframe');
+                    const politica = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">`;
+                    let documento = codigo;
+                    if (/<head(?:\s[^>]*)?>/i.test(documento)) documento = documento.replace(/<head(?:\s[^>]*)?>/i, (m) => m + politica);
+                    else documento = politica + documento;
+                    marco.srcdoc = documento;
                 }
                 if (data.motor) {
                     const pie = document.createElement('div');

@@ -28,6 +28,7 @@ La base de datos se crea sola la primera vez, en backend/codia.db
 import os
 import io
 import re
+import json
 import time
 import uuid
 import base64
@@ -49,7 +50,9 @@ load_dotenv()
 # Las claves se leen en claves.py: soporta varias por proveedor
 # (GEMINI_API_KEYS=a,b,c  o  GEMINI_API_KEY_2, _3...) para repartir la carga
 # y no saturar el límite gratuito de una sola clave.
-from claves import PoolClaves, leer_claves
+from claves import PoolClaves, leer_claves, clasificar_error, es_error_de_servicio
+# Mediciones de tiempo por proveedor, ruta rápida/capaz y compactación de historial.
+from rendimiento import MEDIDOR, Cronometro, medir_stream, clasificar_consulta, orden_proveedores, compactar_historial
 # Nombre del modelo de Gemini que genera imágenes (Google puede cambiar el
 # nombre con el tiempo; si deja de funcionar, revisa el modelo vigente en
 # https://ai.google.dev/gemini-api/docs/image-generation y actualiza aquí
@@ -62,6 +65,22 @@ GROQ_WHISPER_MODEL = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
 # junio de 2026); si este deja de funcionar, revisa la lista vigente en
 # https://console.groq.com/docs/models o https://console.groq.com/docs/deprecations
 GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
+
+# Proveedores OpenAI-compatible opcionales. Solo se activan con claves en .env.
+PROVEEDORES_COMPATIBLES = []
+for _nombre, _clave_env, _base_env, _modelo_env, _base_def, _modelo_def in [
+    ("deepseek", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "https://api.deepseek.com", "deepseek-chat"),
+    ("mistral", "MISTRAL_API_KEY", "MISTRAL_BASE_URL", "MISTRAL_MODEL", "https://api.mistral.ai/v1", "mistral-small-latest"),
+    ("openai", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "https://api.openai.com/v1", "gpt-4o-mini"),
+]:
+    _clave = os.getenv(_clave_env, "").strip()
+    if _clave:
+        PROVEEDORES_COMPATIBLES.append({
+            "nombre": _nombre, "clave": _clave,
+            "base_url": os.getenv(_base_env, _base_def).strip().rstrip("/"),
+            "modelo": os.getenv(_modelo_env, _modelo_def).strip(),
+        })
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
@@ -279,6 +298,14 @@ INSTRUCCION_SISTEMA = (
     "- Escribe código solo cuando la persona lo pida o cuando un ejemplo corto realmente ayude. "
     "Cuando lo hagas, usa bloques con triple backtick y el nombre del lenguaje (por ejemplo ```python), "
     "porque el usuario puede ejecutarlo desde la app, y explica brevemente qué hace.\n"
+    "- EJECUCIÓN Y VISTA PREVIA EN CODIA: la aplicación sí dispone de un ejecutor integrado. Nunca afirmes "
+    "que no puedes ejecutar HTML, CSS o JavaScript directamente ni envíes al usuario a copiar el código "
+    "a Notepad, VS Code, JSFiddle o CodePen como solución. Si el usuario pide crear, probar, ejecutar o "
+    "visualizar una página web, entrega un documento completo dentro de un único bloque ```html, con su "
+    "HTML, CSS dentro de <style> y JavaScript dentro de <script>. La interfaz muestra ese bloque en una "
+    "vista previa aislada dentro del chat. Explica brevemente qué se ha creado y cómo usarlo. Si solo pide "
+    "explicación, responde sin generar una página. No digas que ya lo ejecutaste si no has recibido un "
+    "resultado del entorno; puedes indicar que está listo para previsualizarse en CodIA.\n"
     "- Adapta la longitud: respuestas cortas para preguntas simples y más detalladas cuando el tema lo "
     "requiera. No rellenes. Usa tablas cuando compares cosas y listas cuando enumeres pasos.\n"
     "- Si falta información importante, pregunta lo mínimo necesario. Si no sabes algo, dilo con "
@@ -353,6 +380,21 @@ INSTRUCCION_SISTEMA = (
     "- Responde siempre en español, con tono cercano, claro y con buena actitud."
 )
 
+# --- Rendimiento: modelos, timeouts y límites de historial (todo ajustable por entorno) ---
+GEMINI_CHAT_MODEL = os.getenv("GEMINI_CHAT_MODEL", "gemini-flash-latest")
+# Modelo de Gemini para preguntas simples que caigan en Gemini (por defecto el mismo).
+GEMINI_CHAT_MODEL_SIMPLE = os.getenv("GEMINI_CHAT_MODEL_SIMPLE", GEMINI_CHAT_MODEL)
+# Vacío = no tocar el "pensamiento" de Gemini. Ver _config_gemini.
+GEMINI_THINKING_SIMPLE = os.getenv("GEMINI_THINKING_SIMPLE", "").strip()
+TIMEOUT_GEMINI_S = float(os.getenv("GEMINI_TIMEOUT_S", "25"))
+GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1beta").strip() or "v1beta"
+TIMEOUT_GROQ_S = float(os.getenv("GROQ_TIMEOUT_S", "20"))
+TIMEOUT_COMPATIBLES_S = float(os.getenv("COMPAT_TIMEOUT_S", "25"))
+GEMINI_MAX_MENSAJES_HISTORIAL = int(os.getenv("GEMINI_MAX_HISTORY_MESSAGES", "12"))
+GEMINI_MAX_CARACTERES_HISTORIAL = int(os.getenv("GEMINI_MAX_HISTORY_TOTAL_CHARS", "16000"))
+GROQ_REASONING_SIMPLE = os.getenv("GROQ_REASONING_EFFORT_SIMPLE", "low").strip()
+GROQ_REASONING_COMPLEJA = os.getenv("GROQ_REASONING_EFFORT", "medium").strip()
+
 POOL_GEMINI = PoolClaves("Gemini", [], lambda k: None)
 POOL_GROQ = PoolClaves("Groq", [], lambda k: None)
 GEMINI_DISPONIBLE = False
@@ -363,7 +405,18 @@ if _claves_gemini:
     try:
         from google import genai
 
-        POOL_GEMINI = PoolClaves("Gemini", _claves_gemini, lambda k: genai.Client(api_key=k))
+        def _cliente_gemini(k):
+            try:
+                from google.genai import types as _tipos
+
+                return genai.Client(
+                    api_key=k,
+                    http_options=_tipos.HttpOptions(api_version=GEMINI_API_VERSION, timeout=int(TIMEOUT_GEMINI_S * 1000)),
+                )
+            except Exception:  # noqa: BLE001
+                return genai.Client(api_key=k)
+
+        POOL_GEMINI = PoolClaves("Gemini", _claves_gemini, _cliente_gemini)
         GEMINI_DISPONIBLE = True
     except Exception:
         GEMINI_DISPONIBLE = False
@@ -373,7 +426,15 @@ if _claves_groq:
     try:
         from groq import Groq
 
-        POOL_GROQ = PoolClaves("Groq", _claves_groq, lambda k: Groq(api_key=k))
+        def _cliente_groq(k):
+            # max_retries=0: el SDK reintenta solo (2 veces por defecto) y eso suma esperas
+            # escondidas; el failover entre claves/proveedores ya lo hace CodIA.
+            try:
+                return Groq(api_key=k, timeout=TIMEOUT_GROQ_S, max_retries=0)
+            except TypeError:
+                return Groq(api_key=k)
+
+        POOL_GROQ = PoolClaves("Groq", _claves_groq, _cliente_groq)
         GROQ_DISPONIBLE = True
     except Exception:
         GROQ_DISPONIBLE = False
@@ -382,8 +443,31 @@ if _claves_groq:
 # Cuánto texto de un documento se guarda y se le manda a Gemini. A Groq (su plan
 # gratis tiene un límite de tokens por minuto bastante bajo) se le manda menos.
 MAX_CARACTERES_DOCUMENTO = int(os.getenv("DOC_MAX_CHARS", "12000"))
-MAX_CARACTERES_DOCUMENTO_GROQ = int(os.getenv("DOC_MAX_CHARS_GROQ", "6000"))
+MAX_CARACTERES_DOCUMENTO_GROQ = int(os.getenv("DOC_MAX_CHARS_GROQ", "4000"))
+# Presupuesto conservador para Groq: evita reenviar conversaciones y documentos
+# completos en cada turno, algo que puede agotar el límite de tokens por minuto.
+GROQ_MAX_MENSAJES_HISTORIAL = int(os.getenv("GROQ_MAX_HISTORY_MESSAGES", "6"))
+GROQ_MAX_CARACTERES_POR_MENSAJE = int(os.getenv("GROQ_MAX_HISTORY_CHARS", "1000"))
+GROQ_MAX_CARACTERES_HISTORIAL = int(os.getenv("GROQ_MAX_HISTORY_TOTAL_CHARS", "5000"))
+GROQ_MAX_CARACTERES_PROMPT = int(os.getenv("GROQ_MAX_PROMPT_CHARS", "5000"))
 MAX_BYTES_ADJUNTO = 12 * 1024 * 1024  # Gemini acepta ~20 MB por petición (el base64 pesa +33%)
+
+# Instrucciones compactas para el proveedor de respaldo. La instrucción completa
+# se conserva para Gemini; Groq recibe lo esencial para reducir tokens de entrada.
+INSTRUCCION_GROQ = (
+    "Eres CodIA, un asistente útil, amigable y experto en programación y tecnología. "
+    "Tus creadores son los estudiantes Aland Lastra, Andrés Santander y Anthony Vargas (3ro Técnico B, "
+    "Unidad Educativa Fiscomisional Don Bosco, proyecto de grado 2026-2027); si preguntan por quién te "
+    "creó o por el proyecto, responde con orgullo mencionándolos. "
+    "Responde en español salvo que el usuario pida otro idioma. Puedes ayudar con cualquier tema, "
+    "incluidos estudios, ciencias, matemáticas, historia y conversación. Sé claro, correcto y "
+    "adapta la extensión a la pregunta. No inventes datos; si falta información, pregunta. "
+    "Escribe código solo cuando lo pidan o sea útil; usa bloques Markdown con el lenguaje indicado. "
+    "Para crear una página web, entrega un único bloque ```html completo con CSS en <style> y JS "
+    "en <script>, listo para la vista previa integrada. Para organizadores gráficos solicitados, "
+    "devuelve un único bloque ```organizador con JSON válido según el tipo pedido. No afirmes que "
+    "ejecutaste código si no recibiste el resultado del ejecutor."
+)
 
 
 def _texto_docx(datos_bytes: bytes) -> str:
@@ -483,9 +567,16 @@ def traducir_error_ia(error: Exception) -> str:
         )
     if "API key" in texto_error or "API_KEY_INVALID" in texto_error or "401" in texto_error:
         return "La clave de API configurada no es válida. Revisa el archivo .env del backend."
-    if "timeout" in texto_error.lower() or "timed out" in texto_error.lower():
-        return "El servicio de IA tardó demasiado en responder. Intenta de nuevo."
     bajo = texto_error.lower()
+    if "rate_limit_exceeded" in bajo or "tokens per minute" in bajo or "requested" in bajo and "limit" in bajo:
+        return (
+            "CodIA alcanzó el límite de tokens por minuto de Groq. He reducido el contexto "
+            "que se envía al proveedor; espera un minuto y vuelve a intentarlo."
+        )
+    if "503" in bajo or "unavailable" in bajo or "high demand" in bajo:
+        return "El proveedor de IA está temporalmente saturado. CodIA intentó continuar con otro proveedor; inténtalo de nuevo en unos segundos."
+    if "timeout" in bajo or "timed out" in bajo:
+        return "El servicio de IA tardó demasiado en responder. Intenta de nuevo."
     if "image" in bajo and ("unable to process" in bajo or "invalid" in bajo or "unsupported" in bajo):
         return "No pude leer esa imagen. Prueba con otra en formato JPG o PNG."
     return "No se pudo obtener respuesta de la IA en este momento. Intenta de nuevo en un momento."
@@ -662,7 +753,7 @@ GROQ_VISION_MODELS = [
     m.strip()
     for m in os.getenv(
         "GROQ_VISION_MODELS",
-        "qwen/qwen3.8-27b,qwen/qwen3.6-27b,meta-llama/llama-4-scout-17b-16e-instruct",
+        "qwen/qwen3.8-27b,qwen/qwen3.6-27b",
     ).split(",")
     if m.strip()
 ]
@@ -680,6 +771,28 @@ def _mensaje_con_documento(mensaje: str, nombre: Optional[str], texto: Optional[
     if not texto:
         return mensaje
     return f"{mensaje}\n\n[Documento adjunto: {nombre or 'documento'}]\n{texto[:limite]}"
+
+
+def _historial_para_gemini(historial: List[Mensaje]):
+    """Historial recortado para Gemini: últimos GEMINI_MAX_HISTORY_MESSAGES mensajes, con
+    presupuesto total de caracteres. Solo el documento MÁS RECIENTE de la conversación vuelve
+    a enviarse completo (antes se reenviaba el texto de TODOS los documentos en cada turno).
+    Todo sigue guardado en la base de datos; solo cambia lo que se manda a la IA."""
+    historial = list(historial or [])
+    ultimo_doc = None
+    for i, m in enumerate(historial):
+        if m.rol == "user" and getattr(m, "contexto_documento", None):
+            ultimo_doc = i
+    items = []
+    for i, m in enumerate(historial):
+        extra = ""
+        if i == ultimo_doc:
+            extra = f"[Documento adjunto: {m.documento_nombre or 'documento'}]\n{m.contexto_documento[:MAX_CARACTERES_DOCUMENTO]}"
+        items.append((m.rol, m.contenido or "", extra))
+    compactado = compactar_historial(
+        items, max_mensajes=GEMINI_MAX_MENSAJES_HISTORIAL, presupuesto_chars=GEMINI_MAX_CARACTERES_HISTORIAL
+    )
+    return [("user" if rol == "user" else "model", texto) for rol, texto in compactado]
 
 
 def _contenidos_gemini(
@@ -701,9 +814,8 @@ def _contenidos_gemini(
     from google.genai import types
 
     contenidos = []
-    for m in historial:
-        rol_gemini = "user" if m.rol == "user" else "model"
-        contenidos.append({"role": rol_gemini, "parts": [{"text": _texto_historial(m)}]})
+    for rol_gemini, texto_h in _historial_para_gemini(historial):
+        contenidos.append({"role": rol_gemini, "parts": [{"text": texto_h}]})
 
     if documento_pdf:
         # PDF nativo: Gemini lo lee entero (tablas, gráficos y hasta PDFs escaneados).
@@ -727,12 +839,38 @@ def _contenidos_gemini(
     return contenidos
 
 
+def _recortar_texto(texto: str, limite: int) -> str:
+    texto = (texto or "").strip()
+    if len(texto) <= limite:
+        return texto
+    return texto[-limite:]  # prioriza la parte más reciente del mensaje
+
+
 def _mensajes_groq(historial: List[Mensaje], texto_usuario: str) -> list:
-    mensajes = [{"role": "system", "content": INSTRUCCION_SISTEMA}]
-    for m in historial:
+    """Construye un contexto acotado para Groq y evita superar su cuota TPM.
+
+    La conversación completa permanece guardada en la base de datos; solo se
+    limita lo que se reenvía al proveedor en cada petición.
+    """
+    mensajes = [{"role": "system", "content": INSTRUCCION_GROQ}]
+    recientes = list(historial or [])[-max(1, GROQ_MAX_MENSAJES_HISTORIAL):]
+    caracteres_disponibles = max(0, GROQ_MAX_CARACTERES_HISTORIAL)
+    mensajes_historial = []
+
+    for m in reversed(recientes):
+        if caracteres_disponibles <= 0:
+            break
         rol_groq = "user" if m.rol == "user" else "assistant"
-        mensajes.append({"role": rol_groq, "content": _texto_historial(m, MAX_CARACTERES_DOCUMENTO_GROQ)})
-    mensajes.append({"role": "user", "content": texto_usuario})
+        contenido = _texto_historial(m, min(MAX_CARACTERES_DOCUMENTO_GROQ, GROQ_MAX_CARACTERES_POR_MENSAJE))
+        limite = min(GROQ_MAX_CARACTERES_POR_MENSAJE, caracteres_disponibles)
+        contenido = _recortar_texto(contenido, limite)
+        if contenido:
+            mensajes_historial.append({"role": rol_groq, "content": contenido})
+            caracteres_disponibles -= len(contenido)
+
+    mensajes.extend(reversed(mensajes_historial))
+    texto_actual = _recortar_texto(texto_usuario, GROQ_MAX_CARACTERES_PROMPT)
+    mensajes.append({"role": "user", "content": texto_actual})
     return mensajes
 
 
@@ -763,7 +901,8 @@ def _groq_vision(
             respuesta = POOL_GROQ.ejecutar(
                 lambda cliente, modelo=modelo: cliente.chat.completions.create(
                     model=modelo, messages=mensajes, temperature=0.5
-                )
+                ),
+                incluir_frias=False, parar_en_servicio=True,
             )
             texto = _quitar_pensamiento(respuesta.choices[0].message.content or "")
             if texto:
@@ -772,6 +911,8 @@ def _groq_vision(
         except Exception as e:  # noqa: BLE001
             ultimo_error = e
             print(f"[CodIA] visión Groq: {modelo} falló -> {str(e)[:200]}", flush=True)
+            if es_error_de_servicio(e):
+                break  # el servicio está caído o lento: otro modelo de Groq no lo arregla
     raise ultimo_error or RuntimeError("No hay modelos de visión configurados en Groq")
 
 
@@ -781,6 +922,230 @@ def _nota_sin_vision(texto_usuario: str) -> str:
         + "\n\n[El usuario adjuntó una imagen, pero ningún sistema de visión respondió en este "
         "momento. Avísale amablemente que no pudiste verla y que lo intente de nuevo en un minuto.]"
     )
+
+
+def _orden_compatibles() -> list:
+    """DeepSeek/Mistral/OpenAI en el orden configurado. Los que acaban de fallar por timeout
+    o error 5xx se saltan mientras estén en pausa (salvo que TODOS lo estén)."""
+    activos = [p for p in PROVEEDORES_COMPATIBLES if not MEDIDOR.en_pausa(p["nombre"])]
+    return activos or list(PROVEEDORES_COMPATIBLES)
+
+
+def _cabeceras_compatible(proveedor: dict) -> dict:
+    return {"Authorization": f"Bearer {proveedor['clave']}", "Content-Type": "application/json"}
+
+
+def _respuesta_proveedores_compatibles(mensajes: list, ruta: str = "") -> tuple:
+    """Prueba DeepSeek, Mistral y OpenAI en secuencia si están configurados.
+    Timeout corto de conexión (3 s) y de lectura (COMPAT_TIMEOUT_S, 25 s por defecto):
+    antes eran 10 s y 60 s POR proveedor."""
+    ultimo_error = None
+    for proveedor in _orden_compatibles():
+        cron = Cronometro(proveedor["nombre"], proveedor["modelo"], ruta)
+        try:
+            respuesta = requests.post(
+                proveedor["base_url"] + "/chat/completions",
+                headers=_cabeceras_compatible(proveedor),
+                json={"model": proveedor["modelo"], "messages": mensajes, "temperature": 0.7},
+                timeout=(3.05, TIMEOUT_COMPATIBLES_S),
+            )
+            respuesta.raise_for_status()
+            datos = respuesta.json()
+            texto = datos["choices"][0]["message"]["content"]
+            if isinstance(texto, list):
+                texto = "".join(p.get("text", "") for p in texto if isinstance(p, dict))
+            texto = _quitar_pensamiento(texto or "")
+            if texto.strip():
+                cron.cerrar(True, chars=len(texto))
+                return texto, proveedor["nombre"]
+            raise RuntimeError(f"{proveedor['nombre']} no devolvió texto")
+        except Exception as error:
+            cron.cerrar(False, error)
+            ultimo_error = error
+            print(f"[CodIA] {proveedor['nombre']} falló; probando siguiente: {str(error)[:220]}", flush=True)
+    if ultimo_error:
+        raise ultimo_error
+    raise RuntimeError("No hay proveedores compatibles configurados")
+
+
+def _stream_proveedores_compatibles(mensajes: list, ruta: str = ""):
+    """Igual que la anterior pero con streaming real (SSE): produce (pedazo, proveedor).
+    Solo cambia de proveedor si el fallo ocurre antes del primer pedazo."""
+    ultimo_error = None
+    for proveedor in _orden_compatibles():
+        cron = Cronometro(proveedor["nombre"], proveedor["modelo"], ruta)
+        enviado = False
+        try:
+            with requests.post(
+                proveedor["base_url"] + "/chat/completions",
+                headers=_cabeceras_compatible(proveedor),
+                json={"model": proveedor["modelo"], "messages": mensajes, "temperature": 0.7, "stream": True},
+                timeout=(3.05, TIMEOUT_COMPATIBLES_S),
+                stream=True,
+            ) as respuesta:
+                respuesta.raise_for_status()
+                for linea in respuesta.iter_lines(decode_unicode=True):
+                    if not linea or not linea.startswith("data:"):
+                        continue
+                    dato = linea[5:].strip()
+                    if dato == "[DONE]":
+                        break
+                    try:
+                        delta = json.loads(dato)["choices"][0]["delta"].get("content") or ""
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue
+                    if delta:
+                        cron.primer_token()
+                        enviado = True
+                        yield delta, proveedor["nombre"]
+            if enviado:
+                cron.cerrar(True)
+                return
+            raise RuntimeError(f"{proveedor['nombre']} no devolvió texto")
+        except Exception as error:
+            cron.cerrar(False, error)
+            if enviado:
+                raise  # ya se mostró texto: no se puede cambiar de proveedor a mitad
+            ultimo_error = error
+            print(f"[CodIA] {proveedor['nombre']} (stream) falló; probando siguiente: {str(error)[:220]}", flush=True)
+    if ultimo_error:
+        raise ultimo_error
+    raise RuntimeError("No hay proveedores compatibles configurados")
+
+
+# ---------------------------------------------------------------------------
+# Elección de ruta y de proveedores (rápido para lo simple, capaz para lo complejo)
+# ---------------------------------------------------------------------------
+def _ruta_de_consulta(mensaje_usuario, historial, imagen_base64=None, documento_texto=None, documento_pdf=None) -> str:
+    """'simple' | 'compleja' | 'multimodal'. Reglas baratas, sin llamar a ningún modelo."""
+    historial = list(historial or [])
+    contexto_codigo = any("```" in (m.contenido or "") for m in historial[-2:])
+    contexto_documento = any(getattr(m, "contexto_documento", None) for m in historial)
+    return clasificar_consulta(
+        mensaje_usuario,
+        hay_imagen=bool(imagen_base64),
+        hay_documento=bool(documento_texto or documento_pdf),
+        contexto_codigo=contexto_codigo,
+        contexto_documento=contexto_documento,
+    )
+
+
+def _orden_de_proveedores(ruta: str) -> list:
+    return orden_proveedores(
+        ruta,
+        {"gemini": GEMINI_DISPONIBLE, "groq": GROQ_DISPONIBLE, "compatibles": bool(PROVEEDORES_COMPATIBLES)},
+        MEDIDOR,
+    )
+
+
+def _modelo_gemini(ruta: str) -> str:
+    return GEMINI_CHAT_MODEL_SIMPLE if ruta == "simple" else GEMINI_CHAT_MODEL
+
+
+def _config_gemini(types, ruta: str):
+    """Configuración de generación. Por defecto es la de siempre (solo la instrucción del
+    sistema). Si defines GEMINI_THINKING_SIMPLE (p. ej. 0, o minimal/low según el modelo),
+    se aplica SOLO a preguntas simples que caigan en Gemini."""
+    extra = {}
+    if ruta == "simple" and GEMINI_THINKING_SIMPLE:
+        try:
+            valor = GEMINI_THINKING_SIMPLE.strip()
+            if valor.lstrip("-").isdigit():
+                extra["thinking_config"] = types.ThinkingConfig(thinking_budget=int(valor))
+            else:
+                extra["thinking_config"] = types.ThinkingConfig(thinking_level=valor)
+        except Exception as e:  # noqa: BLE001 - SDK viejo o valor no soportado: se ignora
+            print(f"[CodIA] GEMINI_THINKING_SIMPLE ignorado: {str(e)[:120]}", flush=True)
+    return types.GenerateContentConfig(system_instruction=INSTRUCCION_SISTEMA, **extra)
+
+
+def _kwargs_groq(ruta: str) -> dict:
+    """gpt-oss razona antes de responder; en preguntas simples basta esfuerzo bajo."""
+    if "gpt-oss" not in GROQ_CHAT_MODEL:
+        return {}
+    esfuerzo = GROQ_REASONING_SIMPLE if ruta == "simple" else GROQ_REASONING_COMPLEJA
+    return {"reasoning_effort": esfuerzo} if esfuerzo else {}
+
+
+def _groq_crear(cliente, **kw):
+    """chat.completions.create; si el SDK de groq instalado es tan viejo que no conoce
+    reasoning_effort, reintenta sin ese parámetro (en vez de dejar a Groq inutilizable)."""
+    try:
+        return cliente.chat.completions.create(**kw)
+    except TypeError as e:
+        if "reasoning_effort" in kw and "reasoning_effort" in str(e):
+            kw.pop("reasoning_effort")
+            return cliente.chat.completions.create(**kw)
+        raise
+
+
+def _vision_no_reintentable(error: Exception) -> bool:
+    """Si la visión falló por cuota o por caída del servicio, repetir con el mismo
+    proveedor (texto + nota de 'no pude ver la imagen') solo suma otra espera."""
+    return clasificar_error(error) != "otro" or es_error_de_servicio(error)
+
+
+# ---------------------------------------------------------------------------
+# Un intento completo (sin streaming) por proveedor
+# ---------------------------------------------------------------------------
+def _gemini_completo(ruta, mensaje_usuario, historial, imagen_base64, imagen_mime,
+                     documento_texto, documento_nombre, documento_pdf) -> str:
+    from google.genai import types
+
+    contenidos = _contenidos_gemini(
+        mensaje_usuario, historial, imagen_base64, imagen_mime,
+        documento_texto, documento_nombre, documento_pdf,
+    )
+    modelo = _modelo_gemini(ruta)
+    config = _config_gemini(types, ruta)
+    cron = Cronometro("gemini", modelo, ruta)
+    try:
+        respuesta = POOL_GEMINI.ejecutar(
+            lambda cliente: cliente.models.generate_content(model=modelo, contents=contenidos, config=config),
+            incluir_frias=False, parar_en_servicio=True,
+        )
+        texto = respuesta.text
+        if not texto:
+            raise ValueError("Gemini no devolvió texto (¿respuesta bloqueada?)")
+        cron.cerrar(True, chars=len(texto))
+        return texto
+    except Exception as e:
+        cron.cerrar(False, e)
+        raise
+
+
+def _groq_completo(ruta, texto_para_groq, historial, imagen_base64, imagen_mime) -> str:
+    if imagen_base64:
+        cron_v = Cronometro("groq", "vision", ruta)
+        try:
+            texto = _groq_vision(texto_para_groq, historial, imagen_base64, imagen_mime)
+            cron_v.cerrar(True, chars=len(texto))
+            return texto
+        except Exception as error_vision:  # noqa: BLE001
+            cron_v.cerrar(False, error_vision)
+            print(f"[CodIA] Error de visión en Groq: {error_vision}")
+            if _vision_no_reintentable(error_vision):
+                raise
+    texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
+    mensajes_groq = _mensajes_groq(historial, texto_usuario)
+    modelo = GROQ_CHAT_MODEL
+    extra = _kwargs_groq(ruta)
+    cron = Cronometro("groq", modelo, ruta)
+    try:
+        respuesta = POOL_GROQ.ejecutar(
+            lambda cliente: _groq_crear(
+                cliente, model=modelo, messages=mensajes_groq, temperature=0.7, **extra
+            ),
+            incluir_frias=False, parar_en_servicio=True,
+        )
+        texto = _quitar_pensamiento(respuesta.choices[0].message.content or "")
+        if not texto:
+            raise ValueError("Groq no devolvió texto")
+        cron.cerrar(True, chars=len(texto))
+        return texto
+    except Exception as e:
+        cron.cerrar(False, e)
+        raise
 
 
 def generar_respuesta_ia(
@@ -794,60 +1159,31 @@ def generar_respuesta_ia(
 ):
     """Devuelve (texto_respuesta, proveedor_usado).
 
-    Orden: Gemini (ve imágenes y PDF) -> Groq con visión (si hay imagen) ->
-    Groq solo texto (con el texto extraído del documento)."""
-
-    ultimo_error = None
-
-    if GEMINI_DISPONIBLE:
-        try:
-            from google.genai import types
-
-            contenidos = _contenidos_gemini(
-                mensaje_usuario, historial, imagen_base64, imagen_mime,
-                documento_texto, documento_nombre, documento_pdf,
-            )
-            respuesta = POOL_GEMINI.ejecutar(
-                lambda cliente: cliente.models.generate_content(
-                    model="gemini-flash-latest",
-                    contents=contenidos,
-                    config=types.GenerateContentConfig(system_instruction=INSTRUCCION_SISTEMA),
-                )
-            )
-            if respuesta.text:
-                return respuesta.text, "gemini"
-            raise ValueError("Gemini no devolvió texto (¿respuesta bloqueada?)")
-        except Exception as error_gemini:
-            print(f"[CodIA] Error de Gemini: {error_gemini}")
-            ultimo_error = error_gemini  # seguimos al plan B
-
+    El orden depende de la ruta (ver _ruta_de_consulta / orden_proveedores):
+      - imagen, documento o tarea compleja: Gemini -> Groq -> DeepSeek/Mistral/OpenAI
+      - pregunta simple: Groq -> Gemini -> DeepSeek/Mistral/OpenAI
+    Los proveedores se prueban de UNO en UNO (nunca en paralelo, para no duplicar costos)."""
+    ruta = _ruta_de_consulta(mensaje_usuario, historial, imagen_base64, documento_texto, documento_pdf)
     texto_para_groq = _mensaje_con_documento(
         mensaje_usuario, documento_nombre, documento_texto, MAX_CARACTERES_DOCUMENTO_GROQ
     )
+    ultimo_error = None
 
-    if imagen_base64 and GROQ_DISPONIBLE:
+    for proveedor in _orden_de_proveedores(ruta):
         try:
-            return _groq_vision(texto_para_groq, historial, imagen_base64, imagen_mime), "groq"
-        except Exception as error_vision:  # noqa: BLE001
-            print(f"[CodIA] Error de visión en Groq: {error_vision}")
-            ultimo_error = ultimo_error or error_vision
-
-    if GROQ_DISPONIBLE:
-        try:
-            texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
-            mensajes_groq = _mensajes_groq(historial, texto_usuario)
-
-            respuesta_groq = POOL_GROQ.ejecutar(
-                lambda cliente: cliente.chat.completions.create(
-                    model=GROQ_CHAT_MODEL,
-                    messages=mensajes_groq,
-                    temperature=0.7,
+            if proveedor == "gemini":
+                texto = _gemini_completo(
+                    ruta, mensaje_usuario, historial, imagen_base64, imagen_mime,
+                    documento_texto, documento_nombre, documento_pdf,
                 )
-            )
-            return _quitar_pensamiento(respuesta_groq.choices[0].message.content or ""), "groq"
-        except Exception as error_groq:
-            print(f"[CodIA] Error de Groq: {error_groq}")
-            raise HTTPException(status_code=502, detail=traducir_error_ia(error_groq))
+                return texto, "gemini"
+            if proveedor == "groq":
+                return _groq_completo(ruta, texto_para_groq, historial, imagen_base64, imagen_mime), "groq"
+            texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
+            return _respuesta_proveedores_compatibles(_mensajes_groq(historial, texto_usuario), ruta)
+        except Exception as error:  # noqa: BLE001
+            print(f"[CodIA] Error de {proveedor}: {error}")
+            ultimo_error = error if proveedor == "compatibles" else (ultimo_error or error)
 
     if ultimo_error is not None:
         raise HTTPException(status_code=502, detail=traducir_error_ia(ultimo_error))
@@ -865,6 +1201,75 @@ def _en_pedazos(texto: str, tamano: int = 40):
         yield texto[i : i + tamano]
 
 
+# ---------------------------------------------------------------------------
+# Un intento con streaming por proveedor: producen (pedazo, proveedor)
+# ---------------------------------------------------------------------------
+def _stream_gemini(ruta, mensaje_usuario, historial, imagen_base64, imagen_mime,
+                   documento_texto, documento_nombre, documento_pdf):
+    from google.genai import types
+
+    contenidos = _contenidos_gemini(
+        mensaje_usuario, historial, imagen_base64, imagen_mime,
+        documento_texto, documento_nombre, documento_pdf,
+    )
+    modelo = _modelo_gemini(ruta)
+    config = _config_gemini(types, ruta)
+
+    def _pedazos(cliente):
+        flujo = cliente.models.generate_content_stream(model=modelo, contents=contenidos, config=config)
+        for fragmento in flujo:
+            texto_pedazo = getattr(fragmento, "text", None)
+            if texto_pedazo:
+                yield texto_pedazo
+
+    # El pool prueba otra clave si esta da 429 antes del primer pedazo.
+    for pedazo, _i in POOL_GEMINI.ejecutar_stream(
+        lambda cliente: medir_stream("gemini", modelo, ruta, _pedazos(cliente)),
+        incluir_frias=False, parar_en_servicio=True,
+    ):
+        yield pedazo, "gemini"
+
+
+def _stream_groq(ruta, texto_para_groq, historial, imagen_base64, imagen_mime):
+    if imagen_base64:
+        texto_vision = None
+        cron_v = Cronometro("groq", "vision", ruta)
+        try:
+            texto_vision = _groq_vision(texto_para_groq, historial, imagen_base64, imagen_mime)
+            cron_v.cerrar(True, chars=len(texto_vision))
+        except Exception as error_vision:  # noqa: BLE001
+            cron_v.cerrar(False, error_vision)
+            print(f"[CodIA] Error de visión en Groq (stream): {error_vision}")
+            if _vision_no_reintentable(error_vision):
+                raise
+        if texto_vision:
+            for trozo in _en_pedazos(texto_vision):
+                yield trozo, "groq"
+            return
+
+    texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
+    mensajes_groq = _mensajes_groq(historial, texto_usuario)
+    modelo = GROQ_CHAT_MODEL
+    extra = _kwargs_groq(ruta)
+
+    def _pedazos(cliente):
+        flujo = _groq_crear(
+            cliente, model=modelo, messages=mensajes_groq, temperature=0.7, stream=True, **extra
+        )
+        for fragmento in flujo:
+            if not fragmento.choices:
+                continue
+            delta = fragmento.choices[0].delta.content
+            if delta:
+                yield delta
+
+    for delta, _i in POOL_GROQ.ejecutar_stream(
+        lambda cliente: medir_stream("groq", modelo, ruta, _pedazos(cliente)),
+        incluir_frias=False, parar_en_servicio=True,
+    ):
+        yield delta, "groq"
+
+
 def generar_respuesta_ia_stream(
     mensaje_usuario: str,
     historial: List[Mensaje],
@@ -879,84 +1284,48 @@ def generar_respuesta_ia_stream(
     completa. Esto es lo que hace que el texto aparezca palabra por palabra
     en el chat, como en ChatGPT, en vez de aparecer todo de golpe al final.
 
-    El fallback a Groq solo puede pasar si Gemini falla ANTES de mandar el
+    El cambio de proveedor solo puede pasar si el actual falla ANTES de mandar el
     primer pedazo — una vez que ya se envió algo al usuario, no se puede
     'deshacer' y cambiar de proveedor a mitad de una respuesta.
     """
-    algo_enviado = False
-
-    if GEMINI_DISPONIBLE:
-        try:
-            from google.genai import types
-
-            contenidos = _contenidos_gemini(
-                mensaje_usuario, historial, imagen_base64, imagen_mime,
-                documento_texto, documento_nombre, documento_pdf,
-            )
-
-            def _pedazos_gemini(cliente):
-                flujo = cliente.models.generate_content_stream(
-                    model="gemini-flash-latest",
-                    contents=contenidos,
-                    config=types.GenerateContentConfig(system_instruction=INSTRUCCION_SISTEMA),
-                )
-                for fragmento in flujo:
-                    texto_pedazo = getattr(fragmento, "text", None)
-                    if texto_pedazo:
-                        yield texto_pedazo
-
-            # El pool prueba otra clave si esta da 429 antes del primer pedazo.
-            for texto_pedazo, _i in POOL_GEMINI.ejecutar_stream(_pedazos_gemini):
-                algo_enviado = True
-                yield texto_pedazo, "gemini"
-            if algo_enviado:
-                return
-        except Exception as error_gemini:
-            print(f"[CodIA] Error de Gemini (stream): {error_gemini}")
-            if algo_enviado:
-                yield "\n\n⚠️ La conexión con la IA se interrumpió a mitad de la respuesta.", "gemini"
-                return
-            # todavía no se mandó nada al usuario: es seguro caer al plan B
-
+    ruta = _ruta_de_consulta(mensaje_usuario, historial, imagen_base64, documento_texto, documento_pdf)
     texto_para_groq = _mensaje_con_documento(
         mensaje_usuario, documento_nombre, documento_texto, MAX_CARACTERES_DOCUMENTO_GROQ
     )
+    algo_enviado = False
+    nombre_actual = ""
+    ultimo_error = None
 
-    if imagen_base64 and GROQ_DISPONIBLE:
-        try:
-            texto_vision = _groq_vision(texto_para_groq, historial, imagen_base64, imagen_mime)
-            for trozo in _en_pedazos(texto_vision):
-                yield trozo, "groq"
-            return
-        except Exception as error_vision:  # noqa: BLE001
-            print(f"[CodIA] Error de visión en Groq (stream): {error_vision}")
-
-    if GROQ_DISPONIBLE:
-        try:
+    for proveedor in _orden_de_proveedores(ruta):
+        if proveedor == "gemini":
+            generador = _stream_gemini(
+                ruta, mensaje_usuario, historial, imagen_base64, imagen_mime,
+                documento_texto, documento_nombre, documento_pdf,
+            )
+        elif proveedor == "groq":
+            generador = _stream_groq(ruta, texto_para_groq, historial, imagen_base64, imagen_mime)
+        else:
             texto_usuario = _nota_sin_vision(texto_para_groq) if imagen_base64 else texto_para_groq
-            mensajes_groq = _mensajes_groq(historial, texto_usuario)
+            generador = _stream_proveedores_compatibles(_mensajes_groq(historial, texto_usuario), ruta)
+        try:
+            for pedazo, nombre in generador:
+                algo_enviado = True
+                nombre_actual = nombre
+                yield pedazo, nombre
+            if algo_enviado:
+                return
+            ultimo_error = ultimo_error or RuntimeError(f"{proveedor} no devolvió texto")
+        except Exception as error:  # noqa: BLE001
+            print(f"[CodIA] Error de {proveedor} (stream): {error}")
+            if algo_enviado:
+                yield "\n\n⚠️ La conexión con la IA se interrumpió a mitad de la respuesta.", nombre_actual
+                return
+            ultimo_error = error  # todavía no se mandó nada al usuario: es seguro pasar al siguiente
 
-            def _pedazos_groq(cliente):
-                flujo = cliente.chat.completions.create(
-                    model=GROQ_CHAT_MODEL,
-                    messages=mensajes_groq,
-                    temperature=0.7,
-                    stream=True,
-                )
-                for fragmento in flujo:
-                    delta = fragmento.choices[0].delta.content
-                    if delta:
-                        yield delta
-
-            for delta, _i in POOL_GROQ.ejecutar_stream(_pedazos_groq):
-                yield delta, "groq"
-            return
-        except Exception as error_groq:
-            print(f"[CodIA] Error de Groq (stream): {error_groq}")
-            yield traducir_error_ia(error_groq), "error"
-            return
-
-    yield "No hay ninguna API de IA configurada. Revisa tu archivo .env", "error"
+    if ultimo_error is not None:
+        yield traducir_error_ia(ultimo_error), "error"
+    else:
+        yield "No hay ninguna API de IA configurada. Revisa tu archivo .env", "error"
 
 
 # =========================================================
@@ -1321,6 +1690,7 @@ def estado():
         "documentos_disponible": GEMINI_DISPONIBLE or GROQ_DISPONIBLE,
         "voz_disponible": GROQ_DISPONIBLE,
         "claves": {"gemini": POOL_GEMINI.resumen(), "groq": POOL_GROQ.resumen()},
+        "tiempos": MEDIDOR.resumen(),
     }
 
 
@@ -1452,6 +1822,18 @@ def _preparar_mensaje_usuario(solicitud: "SolicitudChat", conversacion: Conversa
 
     db.commit()
     return solicitud.mensaje, historial_previo, adjuntos
+
+
+_preparar_mensaje_usuario_sin_medir = _preparar_mensaje_usuario
+
+
+def _preparar_mensaje_usuario(solicitud, conversacion, db):  # noqa: F811
+    """Igual que antes, pero mide cuánto tardan la base de datos y los adjuntos."""
+    t0 = time.perf_counter()
+    try:
+        return _preparar_mensaje_usuario_sin_medir(solicitud, conversacion, db)
+    finally:
+        MEDIDOR.registrar_etapa("preparar_mensaje_y_bd", time.perf_counter() - t0)
 
 
 @app.post("/api/chat", response_model=RespuestaChat)

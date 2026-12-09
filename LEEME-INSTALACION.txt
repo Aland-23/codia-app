@@ -1,0 +1,23 @@
+CodIA – respaldo automático de proveedores
+
+INSTALACIÓN
+1. Extrae esta carpeta.
+2. Entra en CodIA/backend.
+3. Copia tu archivo .env actual desde tu proyecto anterior a esta carpeta. NO lo compartas.
+4. Abre PowerShell en backend y ejecuta:
+   python -m pip install -r requirements.txt
+   python -m uvicorn app:app --reload --host 127.0.0.1 --port 8000
+5. En otra terminal, entra en frontend y ejecuta:
+   python -m http.server 5500
+6. Abre http://127.0.0.1:5500
+
+CAMBIOS
+- Conserva Gemini y Groq.
+- Si fallan, prueba DeepSeek, Mistral y OpenAI en ese orden, si sus claves están configuradas.
+- No consulta todos a la vez.
+- Conserva el límite de contexto ya implementado para Groq.
+
+IMPORTANTE
+Este ZIP no incluye .env, base de datos, archivos adjuntos ni claves privadas.
+Conserva tu .env, codia.db y uploads originales y cópialos a la nueva carpeta si necesitas tus datos.
+Las APIs adicionales pueden tener costos y límites. No son obligatorias.

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 _tmp = tempfile.mkdtemp()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/test.db"
+os.environ.setdefault("CODIA_RUTA_RAPIDA", "0")
 for k in list(os.environ):
     if k.startswith(("GEMINI_API_KEY", "GROQ_API_KEY")):
         del os.environ[k]
